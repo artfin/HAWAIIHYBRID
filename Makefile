@@ -1,4 +1,4 @@
-.PHONY: all clean test docs
+.PHONY: all clean docs
 
 CC     ?= gcc
 F      ?= gfortran
@@ -47,6 +47,8 @@ EXAMPLES := examples/phase_space_integration_co2_ar.exe      \
             examples/prmu_calculation_line_test.exe          \
             examples/prmu_calculation_h2_ar_requantized.exe  \
             examples/prmu_calculation_d2_ar_requantized.exe  \
+            examples/h2ar_phase_control.exe                 \
+            examples/h2ar_phase_components.exe              \
             examples/fftrump.exe                             \
             examples/test_sb.exe                             \
             examples/test_loess.exe                          \
@@ -61,9 +63,6 @@ clean:
 	rm -v docs/main.toc
 	rm -v docs/main.aux
 	rm -v docs/main.log
-
-test: $(EXAMPLES)
-	./run_tests.sh	
 
 docs: docs/main.tex
 	cd docs && pdflatex main.tex && bibtex main && pdflatex main.tex
@@ -521,10 +520,7 @@ GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 GIT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
 
 driver.exe: src/driver.c build/mpi_hawaii.o build/mtwist.o build/trajectory.o build/array.o build/angles_handler.o build/hep_hawaii.o build/loess.o
-	$(MPICC) -Wall -Wextra -ggdb $(INC) -DGIT_COMMIT='"$(GIT_COMMIT)"' -DGIT_BRANCH='"$(GIT_BRANCH)"' $^ -o $@ -lm $(LIB_GSL) $(LIB_SUNDIALS) -lstdc++ -ldl -lpthread # -lasan 
-
-hawaii_test.exe: src/hawaii_test.c driver.exe
-	$(CC) $(FLAGS) -isystem ./thirdparty/ $< -o $@
+	$(MPICC) -Wall -Wextra -ggdb $(CPPFLAGS) $(INC) -MMD -MP -MF build/driver.d -MT $@ -DGIT_COMMIT='"$(GIT_COMMIT)"' -DGIT_BRANCH='"$(GIT_BRANCH)"' $< $(filter %.o,$^) -o $@ $(LDFLAGS) -lm $(LIB_GSL) $(LIB_SUNDIALS) -lstdc++ -ldl -lpthread # -lasan
 
 d4b.exe: d4b.c $(OBJ)
 	$(CC) $(FLAGS) $(INC) $^ -o $@ $(LIBS) #-lasan 
@@ -533,4 +529,10 @@ d4b.exe: d4b.c $(OBJ)
 build:
 	mkdir -p $@
 
+# Build configuration changes invalidate the shared engine objects as well.
+build/hawaii.o build/mpi_hawaii.o build/mtwist.o build/trajectory.o build/array.o \
+build/angles_handler.o build/hep_hawaii.o build/loess.o driver.exe: Makefile $(wildcard Makefile.config)
+
+include PES-IDS/h2ar-isotropic/Makefile
+include tests/support/Makefile
 include $(wildcard build/*.d)

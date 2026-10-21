@@ -102,6 +102,7 @@ typedef struct {
     const char* so_potential;
     const char* so_dipole_1;
     const char* so_dipole_2;
+    const char* so_envelope;
 } InputBlock;
 
 typedef struct {
@@ -184,6 +185,11 @@ typedef enum {
     KEYWORD_SO_DIPOLE,
     KEYWORD_SO_DIPOLE_1,
     KEYWORD_SO_DIPOLE_2,
+    KEYWORD_TRANSLATIONAL_ENVELOPE,
+    KEYWORD_ENVELOPE_CHANNELS,
+    KEYWORD_SO_ENVELOPE,
+    KEYWORD_ENVELOPE_WINDOW,
+    KEYWORD_ENVELOPE_DIAGNOSTICS,
 
     KEYWORD_TEMPERATURE,
     KEYWORD_TEMPERATURES,
@@ -269,6 +275,11 @@ const char* KEYWORDS[KEYWORD_COUNT] = {
     [KEYWORD_SO_DIPOLE]                       = "SO_DIPOLE",
     [KEYWORD_SO_DIPOLE_1]                     = "SO_DIPOLE.1",
     [KEYWORD_SO_DIPOLE_2]                     = "SO_DIPOLE.2",
+    [KEYWORD_TRANSLATIONAL_ENVELOPE]          = "TRANSLATIONAL_ENVELOPE",
+    [KEYWORD_ENVELOPE_CHANNELS]               = "ENVELOPE_CHANNELS",
+    [KEYWORD_SO_ENVELOPE]                     = "SO_ENVELOPE",
+    [KEYWORD_ENVELOPE_WINDOW]                 = "ENVELOPE_WINDOW",
+    [KEYWORD_ENVELOPE_DIAGNOSTICS]            = "ENVELOPE_DIAGNOSTICS",
     [KEYWORD_TEMPERATURE]                     = "TEMPERATURE",
     [KEYWORD_TEMPERATURES]                    = "TEMPERATURES",
     [KEYWORD_SATELLITE_TEMPERATURES]          = "SATELLITE_TEMPERATURES",
@@ -322,7 +333,7 @@ const char* KEYWORDS[KEYWORD_COUNT] = {
     /* PROCESSING BLOCK */
     [KEYWORD_SPECTRUM_FREQUENCY_MAX]          = "SPECTRUM_FREQUENCY_MAX",
 }; 
-static_assert(KEYWORD_COUNT == 59, "");
+static_assert(KEYWORD_COUNT == 64, "");
 
 Token_Type EXPECT_TOKEN_AFTER_KEYWORD[KEYWORD_COUNT] = {
     [KEYWORD_PROJECT_NAME]                    = TOKEN_DQSTRING,
@@ -334,6 +345,11 @@ Token_Type EXPECT_TOKEN_AFTER_KEYWORD[KEYWORD_COUNT] = {
     [KEYWORD_SO_DIPOLE]                       = TOKEN_DQSTRING,
     [KEYWORD_SO_DIPOLE_1]                     = TOKEN_DQSTRING,
     [KEYWORD_SO_DIPOLE_2]                     = TOKEN_DQSTRING,
+    [KEYWORD_TRANSLATIONAL_ENVELOPE]          = TOKEN_BOOLEAN,
+    [KEYWORD_ENVELOPE_CHANNELS]               = TOKEN_INTEGER,
+    [KEYWORD_SO_ENVELOPE]                     = TOKEN_DQSTRING,
+    [KEYWORD_ENVELOPE_WINDOW]                 = TOKEN_STRING,
+    [KEYWORD_ENVELOPE_DIAGNOSTICS]            = TOKEN_BOOLEAN,
     [KEYWORD_TEMPERATURE]                     = TOKEN_FLOAT,
     [KEYWORD_TEMPERATURES]                    = TOKEN_OCURLY,
     [KEYWORD_SATELLITE_TEMPERATURES]          = TOKEN_OCURLY,
@@ -1029,6 +1045,7 @@ void print_input_block(InputBlock *input_block) {
     printf("  so_potential = %s\n", input_block->so_potential);
     printf("  so_dipole_1  = %s\n", input_block->so_dipole_1);
     printf("  so_dipole_2  = %s\n", input_block->so_dipole_2);
+    printf("  so_envelope  = %s\n", input_block->so_envelope);
 }
 
 void print_monomer(Monomer *monomer) {
@@ -1077,6 +1094,10 @@ void print_params(CalcParams *params) {
     printf("  accelerate_averaging = %d\n", params->accelerate_averaging);
     printf("  --- pr/mu spectral function calculation ONLY --- \n"); 
     printf("  sf_filename = %s\n", params->sf_filename);
+    printf("  translational_envelope = %d\n", params->translational_envelope);
+    printf("  envelope_channels = %zu\n", params->envelope_channels);
+    printf("  envelope_window = %s\n", params->envelope_window == ENVELOPE_WINDOW_NONE ? "NONE" : "KAISER");
+    printf("  envelope_diagnostics = %d\n", params->envelope_diagnostics);
     printf("  ApproximateFrequencyMax = %.5e\n", params->ApproximateFrequencyMax);
     printf("  R0 = %.5e\n", params->R0);
     printf("  average_time_between_collisions = %.5e\n", params->average_time_between_collisions);
@@ -1431,6 +1452,27 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params)
             }
             case KEYWORD_SO_DIPOLE_1: input_block->so_dipole_1 = strdup(l->string_storage.items); break; 
             case KEYWORD_SO_DIPOLE_2: input_block->so_dipole_2 = strdup(l->string_storage.items); break;
+
+            case KEYWORD_TRANSLATIONAL_ENVELOPE: params->translational_envelope = l->boolean_value; break;
+            case KEYWORD_SO_ENVELOPE: input_block->so_envelope = strdup(l->string_storage.items); break;
+            case KEYWORD_ENVELOPE_DIAGNOSTICS: params->envelope_diagnostics = l->boolean_value; break;
+            case KEYWORD_ENVELOPE_CHANNELS: {
+                if (l->int_number <= 0 || (uint64_t)l->int_number > SIZE_MAX) {
+                    hawaii_fatal("ENVELOPE_CHANNELS must be a positive representable integer");
+                }
+                params->envelope_channels = (size_t)l->int_number;
+                break;
+            }
+            case KEYWORD_ENVELOPE_WINDOW: {
+                if (strcasecmp(l->string_storage.items, "KAISER") == 0) {
+                    params->envelope_window = ENVELOPE_WINDOW_KAISER;
+                } else if (strcasecmp(l->string_storage.items, "NONE") == 0) {
+                    params->envelope_window = ENVELOPE_WINDOW_NONE;
+                } else {
+                    hawaii_fatal("ENVELOPE_WINDOW must be KAISER or NONE");
+                }
+                break;
+            }
 
             case KEYWORD_TEMPERATURE: input_block->Temperature = l->double_number; break;
             case KEYWORD_TEMPERATURES: {
@@ -4018,62 +4060,138 @@ defer:
 
 void *load_symbol(void *handle, const char *symbol_name, bool allow_undefined) 
 {
+    dlerror();
     void *symbol = dlsym(handle, symbol_name);
 
     char *err = dlerror();
     if (!allow_undefined && err != NULL) {
-        PRINT0("ERROR: could not load '%s': %s\n", symbol_name, err);
-        dlclose(handle);
-        exit(1);
+        hawaii_fatal("could not load '%s': %s", symbol_name, err);
     }
 
     return symbol;
 }
 
-void setup_dipole(const char *filepath, dipolePtr *dipole_func, dipoleFree *dipole_free)
+static void *open_library(const char *filepath, int flags)
 {
-    PRINT0("\n\n");
-    PRINT0("*****************************************************\n");
-    PRINT0("Loading dipole from shared library: %s\n", filepath);
-
-    void *so_handle = dlopen(filepath, RTLD_LAZY);
-    if (!so_handle) {
-        PRINT0("ERROR: dlopen: %s\n", dlerror());
-        exit(1);
+    if (filepath == NULL || filepath[0] == '\0') {
+        hawaii_fatal("Shared library path is missing");
     }
+    void *handle = dlopen(filepath, flags);
+    if (handle == NULL) {
+        hawaii_fatal("could not load library '%s': %s", filepath, dlerror());
+    }
+    return handle;
+}
 
-    dlerror(); // clear error log
-               
-    bool ALLOW_UNDEFINED = true;
-    bool MUST_BE_DEFINED = false;
-
-    void (*dipole_init)(bool);
-    dipole_init = load_symbol(so_handle, "dipole_init", ALLOW_UNDEFINED);
-    if (dipole_init != NULL) {
-        INFO("found 'dipole_init' function. Initializing dipole...\n");
-        if (_wrank == 0) {
-            bool log = true;
-            dipole_init(log); 
-        } else {
-            bool log = false;
-            dipole_init(log);
+static void validate_envelope_config(const InputBlock *input, const CalcParams *params)
+{
+    if (!params->translational_envelope) {
+        if (input->so_envelope != NULL || params->envelope_channels != 0 ||
+            params->envelope_diagnostics || params->envelope_window != ENVELOPE_WINDOW_KAISER) {
+            hawaii_fatal("envelope options require TRANSLATIONAL_ENVELOPE = TRUE");
         }
-    } else {
-        INFO("no 'dipole_init' function found\n");
+        return;
+    }
+    if (params->calculation_type != CALCULATION_PR_MU) {
+        hawaii_fatal("TRANSLATIONAL_ENVELOPE is supported only for CALCULATION_TYPE = PR_MU");
+    }
+    if (params->envelope_channels == 0 || input->so_envelope == NULL || input->so_envelope[0] == '\0') {
+        hawaii_fatal("translational envelopes require ENVELOPE_CHANNELS > 0 and SO_ENVELOPE");
+    }
+    if (params->average_time_between_collisions > 0 || params->num_average_time_between_collisions_per_j > 0) {
+        hawaii_fatal("Poisson continuation is not implemented for translational envelopes");
+    }
+}
+
+typedef struct {
+    void *handle;
+    void (*init)(bool log);
+    void (*free)(void);
+} EnvelopeModule;
+
+static EnvelopeModule setup_envelope(const char *filepath, CalcParams *params)
+{
+    PRINT0("Loading translational envelope from shared library: %s (%zu channels)\n",
+           filepath, params->envelope_channels);
+    EnvelopeModule module = { .handle = open_library(filepath, RTLD_NOW | RTLD_LOCAL) };
+    params->envelope_callback = (envelopePtr)load_symbol(module.handle, "envelope_lab", false);
+    module.init = (void (*)(bool))load_symbol(module.handle, "envelope_init", true);
+    module.free = (void (*)(void))load_symbol(module.handle, "envelope_free", true);
+    return module;
+}
+
+typedef struct {
+    void *handle;
+    dipolePtr evaluate;
+    dipoleInit init;
+    dipoleFree free;
+} DipoleModule;
+
+typedef struct {
+    DipoleModule items[2]; // The driver exposes two dipole slots.
+    size_t count;
+    bool initialized;
+} DipoleModules;
+
+static DipoleModule *load_dipole(DipoleModules *modules, const char *filepath)
+{
+    void *handle = open_library(filepath, RTLD_LAZY | RTLD_LOCAL);
+    for (size_t i = 0; i < modules->count; ++i) {
+        if (modules->items[i].handle == handle) {
+            // dlopen increments its reference count even for an existing handle.
+            dlclose(handle);
+            return &modules->items[i];
+        }
     }
 
-    *dipole_free = (dipoleFree) load_symbol(so_handle, "dipole_free", ALLOW_UNDEFINED);
-    if (dipole_free != NULL) {
-        INFO("found 'dipole_free' function.\n")
-    } else {
-        INFO("no 'dipole_free' function found.\n");
-    }
-    
-    *dipole_func = (dipolePtr) load_symbol(so_handle, "dipole_lab", MUST_BE_DEFINED);
+    assert(modules->count < 2);
+    PRINT0("Loading dipole from shared library: %s\n", filepath);
+    DipoleModule *module = &modules->items[modules->count++];
+    module->handle = handle;
+    module->evaluate = (dipolePtr)load_symbol(handle, "dipole_lab", false);
+    module->init = (dipoleInit)load_symbol(handle, "dipole_init", true);
+    module->free = (dipoleFree)load_symbol(handle, "dipole_free", true);
+    return module;
+}
 
-    PRINT0("Successfully loaded\n");
-    PRINT0("*****************************************************\n");
-    PRINT0("\n");
+static void load_dipoles(DipoleModules *modules, const InputBlock *input,
+                         CalculationType calculation_type)
+{
+    assert(modules->count == 0);
+    DipoleModule *first = load_dipole(modules, input->so_dipole_1);
+    DipoleModule *second = input->so_dipole_2 != NULL
+        ? load_dipole(modules, input->so_dipole_2) : first;
+    if ((calculation_type == CALCULATION_PR_MU ||
+         calculation_type == CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING) && first != second) {
+        hawaii_fatal("%s requires one dipole library (SO_DIPOLE)", CALCULATION_TYPES[calculation_type]);
+    }
+    dipole_1 = first->evaluate;
+    dipole_2 = second->evaluate;
+}
+
+static void initialize_dipoles(DipoleModules *modules, const InputBlock *input,
+                               CalculationType calculation_type)
+{
+    load_dipoles(modules, input, calculation_type);
+    for (size_t i = 0; i < modules->count; ++i) {
+        if (modules->items[i].init != NULL) modules->items[i].init(_wrank == 0);
+    }
+    // A library without an init hook may still allocate lazily during evaluation.
+    modules->initialized = true;
+}
+
+static void free_dipoles(DipoleModules *modules)
+{
+    if (modules->initialized) {
+        for (size_t i = modules->count; i > 0; --i) {
+            if (modules->items[i - 1].free != NULL) modules->items[i - 1].free();
+        }
+    }
+    dipole_1 = dipole_2 = NULL;
+    for (size_t i = modules->count; i > 0; --i) {
+        dlclose(modules->items[i - 1].handle);
+    }
+    *modules = (DipoleModules){0};
 }
 
 void setup_pes(InputBlock *input_block) 
@@ -4082,11 +4200,7 @@ void setup_pes(InputBlock *input_block)
     PRINT0("*****************************************************\n");
     PRINT0("Loading potential from shared library: %s\n", input_block->so_potential);
 
-    void *so_handle = dlopen(input_block->so_potential, RTLD_LAZY);
-    if (!so_handle) {
-        PRINT0("ERROR: dlopen: %s\n", dlerror());
-        exit(1);
-    }
+    void *so_handle = open_library(input_block->so_potential, RTLD_LAZY);
 
     dlerror();
     
@@ -4328,6 +4442,7 @@ int main(int argc, char* argv[])
     const char *filename = *rest_argv;
 
     int result = 0;
+    DipoleModules dipoles = {0};
 
     String_Builder file_contents = {0};
     if (!read_entire_file(filename, &file_contents)) {
@@ -4346,6 +4461,7 @@ int main(int argc, char* argv[])
 
     Processing_Params processing_params = {0};
     parse_params(&l, &calc_params, &input_block, &monomer1, &monomer2, &processing_params);
+    validate_envelope_config(&input_block, &calc_params);
     
     
     if (*debug) {
@@ -4387,7 +4503,8 @@ int main(int argc, char* argv[])
             all_ok = false;
         }
 
-        bool requires_dipole = calc_params.calculation_type != CALCULATION_PARTITION_FUNCTION;
+        bool requires_dipole = calc_params.calculation_type != CALCULATION_PARTITION_FUNCTION &&
+                               !calc_params.translational_envelope;
         if (requires_dipole && input_block.so_dipole_1 != NULL) {
             if (access(input_block.so_dipole_1, F_OK) == 0) {
                 INFO("%s: library with dipole (1) is available\n", input_block.so_dipole_1);
@@ -4408,6 +4525,21 @@ int main(int argc, char* argv[])
                 all_ok = false;
             }
         } 
+
+        if (calc_params.translational_envelope) {
+            if (access(input_block.so_envelope, F_OK) != 0) {
+                ERROR("%s: library with translational envelope is not found\n", input_block.so_envelope);
+                all_ok = false;
+            } else {
+                EnvelopeModule module = setup_envelope(input_block.so_envelope, &calc_params);
+                dlclose(module.handle);
+                calc_params.envelope_callback = NULL;
+            }
+        }
+
+        if (all_ok && requires_dipole) {
+            load_dipoles(&dipoles, &input_block, calc_params.calculation_type);
+        }
 
         if (all_ok) { 
             INFO("Configuration file validated successfully\n");
@@ -4522,32 +4654,27 @@ int main(int argc, char* argv[])
 
     switch (calc_params.calculation_type) {
         case CALCULATION_PR_MU: {
-            if (strcmp(input_block.so_dipole_1, input_block.so_dipole_2) != 0) {
-                PRINT0("ERROR: for PR_MU calculation we expect to have only one dipole\n");
-                exit(1);
+            EnvelopeModule envelope = {0};
+            if (calc_params.translational_envelope) {
+                envelope = setup_envelope(input_block.so_envelope, &calc_params);
+                if (envelope.init != NULL) envelope.init(_wrank == 0);
+            } else {
+                initialize_dipoles(&dipoles, &input_block, calc_params.calculation_type);
             }
-            
-            assert(input_block.so_dipole_1 != NULL);
-            setup_dipole(input_block.so_dipole_1, &dipole_1, &free_dipole_1);
-            dipole_2 = dipole_1;
 
             setup_pes(&input_block);
-
             MoleculeSystem ms = init_ms_from_monomers(input_block.reduced_mass, &monomer1, &monomer2, 0);
             SFnc sf = calculate_spectral_function_using_prmu_representation_and_save(&ms, &calc_params, input_block.Temperature);
-
+            if (envelope.handle != NULL) {
+                if (envelope.free != NULL) envelope.free();
+                calc_params.envelope_callback = NULL;
+                dlclose(envelope.handle);
+            }
             UNUSED(sf);
             break;
         }
         case CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING: {
-            if (strcmp(input_block.so_dipole_1, input_block.so_dipole_2) != 0) {
-                PRINT0("ERROR: for PR_MU_TRANSITION_FREQUENCY_SAMPLING calculation we expect to have only one dipole\n");
-                exit(1);
-            }
-
-            assert(input_block.so_dipole_1 != NULL);
-            setup_dipole(input_block.so_dipole_1, &dipole_1, &free_dipole_1);
-            dipole_2 = dipole_1;
+            initialize_dipoles(&dipoles, &input_block, calc_params.calculation_type);
 
             setup_pes(&input_block);
 
@@ -4558,41 +4685,25 @@ int main(int argc, char* argv[])
             break;
         }
         case CALCULATION_CORRELATION_SINGLE: {
-            setup_dipole(input_block.so_dipole_1, &dipole_1, &free_dipole_1);
-            if (input_block.so_dipole_2 != NULL) {
-                setup_dipole(input_block.so_dipole_2, &dipole_2, &free_dipole_2);
-            } else {
-                dipole_2 = dipole_1;
-            }
+            initialize_dipoles(&dipoles, &input_block, calc_params.calculation_type);
 
             setup_pes(&input_block);
 
             MoleculeSystem ms = init_ms_from_monomers(input_block.reduced_mass, &monomer1, &monomer2, 0);
             calculate_correlation_and_save(&ms, &calc_params, input_block.Temperature);
            
-            if (_wrank == 0) { 
-                if (run_processing(&processing_params, &oc)) {
-                    PRINT0("ERROR: an error occured when running PROCESSING block\n");
-                    exit(1); 
-                }
+            int processing_status = 0;
+            if (_wrank == 0) {
+                processing_status = run_processing(&processing_params, &oc);
+                if (processing_status != 0) ERROR("an error occurred when running PROCESSING block\n");
             }
+            MPI_Bcast(&processing_status, 1, MPI_INT, 0, MPI_COMM_WORLD);
+            if (processing_status != 0) return_defer(1);
 
             break;
         } 
         case CALCULATION_CORRELATION_ARRAY: {
-            setup_dipole(input_block.so_dipole_1, &dipole_1, &free_dipole_1);
-           
-            // Maybe this creates a bit of a mess when a 'dipole_2' function may be set (equal to 'dipole_1') but its counterpart
-            // 'free_dipole_2' is not set to avoid double free call.
-            if (input_block.so_dipole_2 != NULL) {
-                if (strcmp(input_block.so_dipole_1, input_block.so_dipole_2) == 0) {
-                    dipole_2 = dipole_1;
-                } else {
-                    setup_dipole(input_block.so_dipole_2, &dipole_2, &free_dipole_2);
-                }
-            } else {
-                dipole_2 = dipole_1;
-            }
+            initialize_dipoles(&dipoles, &input_block, calc_params.calculation_type);
 
             setup_pes(&input_block);
 
@@ -4602,16 +4713,6 @@ int main(int argc, char* argv[])
             CFncArray ca = calculate_correlation_array_and_save(&ms, &calc_params, base_temperature);
 
             PRINT0("\n\n");
-
-            if (free_dipole_1 != NULL) {
-                INFO("deinitializing dipole_1...\n");
-                free_dipole_1();
-            }
-            
-            if (free_dipole_2 != NULL) {
-                INFO("deinitializing dipole_2...\n");
-                free_dipole_2();
-            }
 
             free_cfnc_array(ca);
             free_ms(&ms);
@@ -4636,13 +4737,8 @@ int main(int argc, char* argv[])
             break; 
         }
         case CALCULATION_PHASE_SPACE_M2: {
-            setup_dipole(input_block.so_dipole_1, &dipole_1, &free_dipole_1);
-            if (input_block.so_dipole_2 != NULL) {
-                setup_dipole(input_block.so_dipole_2, &dipole_2, &free_dipole_2);
-            } else {
-                dipole_2 = dipole_1;
-            }
-            
+            initialize_dipoles(&dipoles, &input_block, calc_params.calculation_type);
+
             setup_pes(&input_block);
             
             MoleculeSystem ms = init_ms_from_monomers(input_block.reduced_mass, &monomer1, &monomer2, 0);
@@ -4682,12 +4778,7 @@ int main(int argc, char* argv[])
             break;
         }
         case CALCULATION_PHASE_SPACE_M0: {
-            setup_dipole(input_block.so_dipole_1, &dipole_1, &free_dipole_1);
-            if (input_block.so_dipole_2 != NULL) {
-                setup_dipole(input_block.so_dipole_2, &dipole_2, &free_dipole_2);
-            } else {
-                dipole_2 = dipole_1;
-            }
+            initialize_dipoles(&dipoles, &input_block, calc_params.calculation_type);
 
             setup_pes(&input_block);
 
@@ -4812,6 +4903,7 @@ int main(int argc, char* argv[])
 
 
 defer:
+    free_dipoles(&dipoles);
     if (_logfile) fclose(_logfile);
     sb_free(&file_contents);
     MPI_Finalize();

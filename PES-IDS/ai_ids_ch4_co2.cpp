@@ -1066,7 +1066,8 @@ void dipole_vector(double *q, double dip[3])
     dip[2] = res(2);
 }
 
-void dipole_init() {
+void dipole_init(bool log) {
+    (void)log; // This adapter has no initialization messages.
     size_t size1 = gsl_sf_legendre_array_n(lmax_bond);
     LegP1 = (double*) malloc(size1 * sizeof(double));
     
@@ -1074,7 +1075,7 @@ void dipole_init() {
     LegP2 = (double*) malloc(size2 * sizeof(double));
 }
 
-void dipole_free() {
+void dipole_free(void) {
     free(LegP1);
     free(LegP2);
 }

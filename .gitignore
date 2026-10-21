@@ -26,3 +26,6 @@ docs/*.toc
 run_*/
 
 TAGS
+
+__pycache__/
+*.pyc

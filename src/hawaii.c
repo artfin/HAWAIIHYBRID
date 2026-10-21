@@ -16,6 +16,8 @@
 #define DEFAULT_NSWITCH_HISTOGRAM_MAX 20.0
 
 #include "hawaii.h"
+#include <limits.h>
+#include <stdint.h>
 
 #define ARENA_IMPLEMENTATION
 #include "arena.h"
@@ -25,9 +27,7 @@
 
 
 dipolePtr dipole_1       = NULL;
-dipoleFree free_dipole_1 = NULL;
 dipolePtr dipole_2       = NULL;
-dipoleFree free_dipole_2 = NULL;
 pesPtr pes               = NULL;
 dpesPtr dpes             = NULL;
 
@@ -69,6 +69,70 @@ MonomerType MONOMER_TYPES[MONOMER_COUNT] = {
     ROTOR, 
     ROTOR_REQUANTIZED_ROTATION,
 };
+
+void hawaii_fatal(const char *format, ...)
+{
+    int rank = _wrank;
+#ifdef USE_MPI
+    int initialized = 0, finalized = 0;
+    MPI_Initialized(&initialized);
+    if (initialized) {
+        MPI_Finalized(&finalized);
+        if (!finalized) MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    }
+#endif
+    va_list args;
+    fprintf(stderr, "ERROR [%d]: ", rank);
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+    fputc('\n', stderr);
+    fflush(stderr);
+    if (_logfile != NULL && _logfile != stderr) {
+        fprintf(_logfile, "ERROR [%d]: ", rank);
+        va_start(args, format);
+        vfprintf(_logfile, format, args);
+        va_end(args);
+        fputc('\n', _logfile);
+        fflush(_logfile);
+    }
+#ifdef USE_MPI
+    if (initialized && !finalized) MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+#endif
+    exit(EXIT_FAILURE);
+}
+
+static size_t initialize_random_seed(size_t seed)
+/* An explicit nonzero argument takes precedence over the environment. */
+{
+    if (seed == 0) {
+        const char *value = getenv("HAWAII_SEED");
+        if (value == NULL) {
+            seed = mt_goodseed();
+        } else {
+            if (*value == '\0') hawaii_fatal("HAWAII_SEED must contain an unsigned decimal integer");
+            for (const char *p = value; *p; ++p) {
+                if (*p < '0' || *p > '9') {
+                    hawaii_fatal("HAWAII_SEED must contain an unsigned decimal integer");
+                }
+            }
+            errno = 0;
+            char *end = NULL;
+            unsigned long long base = strtoull(value, &end, 10);
+            if (errno == ERANGE || *end != '\0' || base > SIZE_MAX) {
+                hawaii_fatal("HAWAII_SEED is outside the supported integer range");
+            }
+            if (_wrank < 0 || (size_t)_wrank > (SIZE_MAX - (size_t)base) / 104729u) {
+                hawaii_fatal("HAWAII_SEED plus the MPI rank offset overflows");
+            }
+            seed = (size_t)base + 104729u * (size_t)_wrank;
+        }
+    }
+    /* mt_seed32 maps zero to its fixed default seed, so HAWAII_SEED=0 is
+     * deterministic too; only an absent environment value requests entropy. */
+    mt_seed32(seed);
+    return seed;
+}
 
 MoleculeSystem init_ms_from_monomers(double mu, Monomer *m1, Monomer *m2, size_t seed)
 /**
@@ -160,13 +224,7 @@ MoleculeSystem init_ms_from_monomers(double mu, Monomer *m1, Monomer *m2, size_t
     
     memset(ms.intermolecular_qp, 0.0, 6 * sizeof(double));
 
-    if (seed > 0) {
-        ms.seed = seed; 
-        mt_seed32(seed);
-    } else {
-        ms.seed = mt_goodseed();
-        mt_seed32(ms.seed);
-    }
+    ms.seed = initialize_random_seed(seed);
 
     PRINT0("Length of Q vector:  3 + %d + %d = %zu\n", (ms.m1.t % MODULO_BASE)/2, (ms.m2.t % MODULO_BASE)/2, ms.Q_SIZE); 
     PRINT0("Length of QP vector: 6 + %d + %d = %zu\n", (ms.m1.t % MODULO_BASE), (ms.m2.t % MODULO_BASE), ms.QP_SIZE);
@@ -189,7 +247,8 @@ MoleculeSystem init_ms(double mu, MonomerType t1, MonomerType t2, double *II1, d
  *            @ref MonomerType::LINEAR_MOLECULE_REQ_INTEGER and @ref MonomerType::LINEAR_MOLECULE_REQ_HALFINTEGER) and rotor 
  *            (@ref MonomerType::ROTOR and @ref MonomerType::ROTOR_REQUANTIZED_ROTATION).
  * @param I2: Inertia tensor values for the second monomer.
- * @param seed: Seed to set up random number generator (Mersenne Twister). A unique seed will be produced if `0` value is passed. 
+ * @param seed: A nonzero seed overrides HAWAII_SEED. With zero, use HAWAII_SEED plus the MPI rank offset when set,
+ *              otherwise generate a seed for the Mersenne Twister.
  */
 {
     INIT_WRANK;
@@ -267,14 +326,8 @@ MoleculeSystem init_ms(double mu, MonomerType t1, MonomerType t2, double *II1, d
     
     memset(ms.intermolecular_qp, 0.0, 6 * sizeof(double));
 
-    if (seed > 0) {
-        ms.seed = seed; 
-        mt_seed32(seed);
-    } else {
-        ms.seed = mt_goodseed();
-        mt_seed32(ms.seed);
-    }
-    
+    ms.seed = initialize_random_seed(seed);
+
     time(&ms.init_rawtime);
     struct tm *init_timeinfo;
     init_timeinfo = localtime(&ms.init_rawtime);
@@ -431,6 +484,7 @@ double find_closest_half_integer(double j)
     double higher = r + 1.5;
     return (fabs(j - lower) < fabs(j - higher)) ? lower : higher;
 }
+
 
 void j_monomer(Monomer *m, double j[3])
 /** 
@@ -2426,7 +2480,7 @@ int correlation_eval(Arena *a, MoleculeSystem *ms, Trajectory *traj, CalcParams 
         status = make_step(traj, tout, &t);
         if (status) {
             printf("CVODE ERROR: status = %d\n", status);
-            break;
+            return status;
         }
 
         extract_q_and_write_into_ms(ms);
@@ -2519,7 +2573,7 @@ int correlation_eval(Arena *a, MoleculeSystem *ms, Trajectory *traj, CalcParams 
         status = make_step(traj, tout, &t);
         if (status) {
             printf("CVODE ERROR: status = %d\n", status);
-            break;
+            return status;
         }
 
         extract_q_and_write_into_ms(ms);
@@ -3404,7 +3458,13 @@ if (_wrank > 0) {
                     int status = correlation_eval(&a, ms, &traj, params, crln, &tps); 
                     arena_rewind(&a, eval_mark);
 
-                    if (status == -1) continue;
+                    if (status != 0) {
+                        fprintf(stderr, "ERROR: correlation trajectory failed on MPI rank %d with status %d; aborting before accumulation.\n",
+                                _wrank, status);
+                        fflush(stderr);
+                        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+                        exit(EXIT_FAILURE);
+                    }
                 }
 
                 if (params->ps == PAIR_STATE_FREE_AND_METASTABLE) {
@@ -3509,7 +3569,39 @@ if (_wrank > 0) {
             int r = write_correlation_function_ext(fp, total_crln);
             _print0_suppress_info = false;
 
+            if (r < 0 || ferror(fp)) {
+                fprintf(stderr, "ERROR: could not save cumulative correlation to '%s'.\n", params->cf_filename);
+                fflush(stderr);
+                MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+                exit(EXIT_FAILURE);
+            }
             INFO("wrote %d characters to '%s'\n\n", r, params->cf_filename);
+
+            /* Preserve cumulative snapshots so disjoint iteration means can be recovered. */
+            String_Builder checkpoint_name = {0};
+            sb_append_format(&checkpoint_name, "%s.iter%04zu.txt", params->cf_filename, iter + 1);
+            FILE *checkpoint_fp = fopen(checkpoint_name.items, "w");
+            if (checkpoint_fp == NULL) {
+                fprintf(stderr, "ERROR: could not open correlation checkpoint '%s': %s\n",
+                        checkpoint_name.items, strerror(errno));
+                fflush(stderr);
+                MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+                exit(EXIT_FAILURE);
+            }
+            _print0_suppress_info = true;
+            int checkpoint_chars = write_correlation_function_ext(checkpoint_fp, total_crln);
+            _print0_suppress_info = false;
+            bool checkpoint_error = checkpoint_chars < 0 || ferror(checkpoint_fp);
+            if (fflush(checkpoint_fp) != 0) checkpoint_error = true;
+            if (fclose(checkpoint_fp) != 0) checkpoint_error = true;
+            if (checkpoint_error) {
+                fprintf(stderr, "ERROR: could not save correlation checkpoint '%s'.\n", checkpoint_name.items);
+                fflush(stderr);
+                MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+                exit(EXIT_FAILURE);
+            }
+            INFO("wrote %d characters to checkpoint '%s'\n\n", checkpoint_chars, checkpoint_name.items);
+            sb_free(&checkpoint_name);
 	    }
 
         if (ms->m1.nswitch_histogram.is_allocated) {
@@ -3576,7 +3668,59 @@ void gsl_fft_square(double *farr, size_t N) {
     }
 }
 
+typedef struct {
+    double raw;
+    double windowed;
+    double fft;
+} ChannelPower;
+
+/* Transform one real time series into unnormalized one-sided FFT powers.
+ * Optional diagnostic sums are left unweighted so callers preserve their
+ * trajectory weights and spectral accumulation order.
+ */
+static void transform_channel_power(double *channel, size_t nfft, double sampling_time,
+                                    EnvelopeWindow window, ChannelPower *power)
+{
+    if (nfft < 2 || (nfft & (nfft - 1)) != 0) {
+        hawaii_fatal("Channel FFT requires a power-of-two length of at least 2");
+    }
+    if (window != ENVELOPE_WINDOW_KAISER && window != ENVELOPE_WINDOW_NONE) {
+        hawaii_fatal("Unsupported channel window");
+    }
+    if (power != NULL) {
+        *power = (ChannelPower){0};
+        for (size_t i = 0; i < nfft; ++i) power->raw += channel[i] * channel[i];
+    }
+    if (window == ENVELOPE_WINDOW_KAISER) {
+        kaiser_apodization((Array){.data = channel, .n = nfft}, sampling_time);
+    }
+    if (power != NULL) {
+        for (size_t i = 0; i < nfft; ++i) power->windowed += channel[i] * channel[i];
+    }
+
+    int fft_status = gsl_fft_real_radix2_transform(channel, 1, nfft);
+    if (fft_status != GSL_SUCCESS) hawaii_fatal("Channel FFT failed with status %d", fft_status);
+    gsl_fft_square(channel, nfft);
+
+    if (power != NULL) {
+        power->fft = channel[0] + channel[nfft / 2];
+        for (size_t i = 1; i < nfft / 2; ++i) power->fft += 2 * channel[i];
+    }
+}
+
 #include "angles_handler.hpp"
+
+static void record_angular_momentum_histogram(Monomer *m, gsl_histogram **histogram)
+{
+    if (*histogram == NULL) return;
+    double j[3];
+    j_monomer(m, j);
+    double magnitude = sqrt(j[0] * j[0] + j[1] * j[1] + j[2] * j[2]);
+    while (magnitude >= (*histogram)->range[(*histogram)->n]) {
+        *histogram = gsl_histogram_extend_right(*histogram, 5);
+    }
+    gsl_histogram_increment(*histogram, magnitude);
+}
 
 SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSystem *ms, CalcParams *params, double Temperature) 
 /** 
@@ -3585,11 +3729,34 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
  */
 {
     // TODO: should we do any M0/M2 estimates at the beginning and then show the convergence throughtout the iterations? 
-    assert(dipole_1 != NULL);
-    assert(dipole_2 != NULL);
-
-    // TODO: experiment with calculating a 'mixed-dipole' spectral function
-    assert(dipole_1 == dipole_2);
+    const size_t nchannels = params->translational_envelope ? params->envelope_channels : 0;
+    const size_t nfft = params->MaxTrajectoryLength;
+    if (params->translational_envelope) {
+        if (nchannels == 0 || params->envelope_callback == NULL) {
+            hawaii_fatal("Translational envelopes require positive ENVELOPE_CHANNELS and an envelope callback");
+        }
+        if (nfft < 2 || (nfft & (nfft - 1)) != 0 || nfft > INT_MAX) {
+            hawaii_fatal("Translational envelopes require a power-of-two MaxTrajectoryLength between 2 and INT_MAX");
+        }
+        if (nchannels > SIZE_MAX / sizeof(double) ||
+            nfft > SIZE_MAX / sizeof(double) / nchannels) {
+            hawaii_fatal("Translational envelope buffer size overflows");
+        }
+        if (params->envelope_window != ENVELOPE_WINDOW_KAISER &&
+            params->envelope_window != ENVELOPE_WINDOW_NONE) {
+            hawaii_fatal("Unsupported translational envelope window");
+        }
+        if (params->average_time_between_collisions > 0 ||
+            params->average_time_between_collisions_per_j != NULL ||
+            params->num_average_time_between_collisions_per_j > 0) {
+            hawaii_fatal("Translational envelopes do not support Poisson analytic continuation");
+        }
+    } else {
+        assert(dipole_1 != NULL);
+        assert(dipole_2 != NULL);
+        // TODO: experiment with calculating a 'mixed-dipole' spectral function
+        assert(dipole_1 == dipole_2);
+    }
 
     assert(params->MaxTrajectoryLength > 0);
     assert(params->sampling_time > 0);
@@ -3745,27 +3912,42 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
     PRINT0("The frequency step with provided parameters:            %.3e cm-1\n", frequency_step);
     PRINT0("The spectral function will be calculated in the range [0 .. %.3e cm-1] for %zu points\n", max_frequency, frequency_array_length);
 
-    PRINT0("NOTE: Connes apodization will be applied to the time dependence of dipole before applying Fourier transform\n"); 
+    if (params->translational_envelope) {
+        PRINT0("Translational envelopes: %zu channels, %s window\n", params->envelope_channels,
+               params->envelope_window == ENVELOPE_WINDOW_KAISER ? "Kaiser" : "no");
+    } else {
+        PRINT0("NOTE: Kaiser apodization will be applied to the dipole before Fourier transformation\n");
+    }
 
     // convert spectral funciton [atomic units -> J * m^6 * s]
     double SF_COEFF = Hartree * pow(ALU, 6) * ATU * params->R0 * params->R0 * params->sampling_time * params->sampling_time * params->pair_symmetry_factor;
 
+    double *envelope = NULL;
+    double *envelope_sample = NULL;
+    double diagnostic_raw = 0.0, diagnostic_windowed = 0.0, diagnostic_fft = 0.0;
+    if (params->translational_envelope) {
+        envelope = calloc(nchannels * nfft, sizeof(double));
+        envelope_sample = malloc(nchannels * sizeof(double));
+        if (envelope == NULL || envelope_sample == NULL) {
+            hawaii_fatal("Could not allocate translational envelope buffers (%zu channels, %zu samples)",
+                         nchannels, nfft);
+        }
+    }
+
     size_t local_ntrajectories = params->total_trajectories / params->niterations / _wsize;
 
-    // These arrays can become quite large and are allocated only once per calculation,
-    // so it's likely not beneficial to allocate them within the arena
-    double *dipx = (double*) malloc(params->MaxTrajectoryLength*sizeof(double));
-    assert(dipx != NULL && "ASSERT: not enough memory!\n");
-    memset(dipx, 0, params->MaxTrajectoryLength * sizeof(double)); 
+    // Cartesian and envelope buffers are disjoint; envelope-only models
+    // need neither dipole callbacks nor storage for Cartesian dipoles.
+    double *dipx = NULL, *dipy = NULL, *dipz = NULL;
+    if (!params->translational_envelope) {
+        dipx = calloc(nfft, sizeof(double));
+        dipy = calloc(nfft, sizeof(double));
+        dipz = calloc(nfft, sizeof(double));
+        if (dipx == NULL || dipy == NULL || dipz == NULL) {
+            hawaii_fatal("Could not allocate Cartesian dipole buffers");
+        }
+    }
 
-    double *dipy = (double*) malloc(params->MaxTrajectoryLength*sizeof(double));
-    assert(dipy != NULL && "ASSERT: not enough memory!\n");
-    memset(dipy, 0, params->MaxTrajectoryLength*sizeof(double)); 
-
-    double *dipz = (double*) malloc(params->MaxTrajectoryLength*sizeof(double));
-    assert(dipz != NULL && "ASSERT: not enough memory!\n"); 
-    memset(dipz, 0, params->MaxTrajectoryLength*sizeof(double)); 
-    
     SFnc sf_iter = {
         .nu          = NULL,
         .data        = (double*) arena_alloc(&a, frequency_array_length*sizeof(double)),
@@ -3791,41 +3973,51 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
     traj.check_energy_conservation = false;
 
     
-    if (params->partial_partition_function_ratio == 0) {
-        PRINT0("\n\n");
-        INFO("No value of the ratio of partial partition function (ppf) to full partition function is provided\n");
-        PRINT0("Invoking estimation of ppf using adaptive Monte Carlo integration\n");
+    double prelim_M0 = NAN, prelim_M2 = NAN;
+    if (params->translational_envelope) {
+        PRINT0("Skipping preliminary Cartesian-dipole M0/M2 estimates for translational envelopes.\n");
+    } else {
+        if (params->partial_partition_function_ratio == 0 &&
+            (params->initialM0_npoints > 0 || params->initialM2_npoints > 0)) {
+            PRINT0("\n\n");
+            INFO("No value of the ratio of partial partition function (ppf) to full partition function is provided\n");
+            PRINT0("Invoking estimation of ppf using adaptive Monte Carlo integration\n");
     
-        double pf_analytic = analytic_full_partition_function_by_V(ms, Temperature);
-        PRINT0("Full partition function Q/V = %.12lf\n", pf_analytic);
+            double pf_analytic = analytic_full_partition_function_by_V(ms, Temperature);
+            PRINT0("Full partition function Q/V = %.12lf\n", pf_analytic);
 
-        assert(params->sampler_Rmin > 0);
-        assert(params->sampler_Rmax > 0);
+            assert(params->sampler_Rmin > 0);
+            assert(params->sampler_Rmax > 0);
 
-        double hep_ppf, hep_ppf_err;
-        c_mpi_perform_integration(ms, INTEGRAND_PF, params, Temperature, 15, 2e6, &hep_ppf, &hep_ppf_err);
+            double hep_ppf, hep_ppf_err;
+            c_mpi_perform_integration(ms, INTEGRAND_PF, params, Temperature, 15, 2e6, &hep_ppf, &hep_ppf_err);
 
-        PRINT0("Partial partition function Qp/V = %.12lf\n", hep_ppf);
+            PRINT0("Partial partition function Qp/V = %.12lf\n", hep_ppf);
         
-        double ppf_ratio = hep_ppf / pf_analytic;
-        PRINT0("Ratio of partial partition to full partition function: %.5e\n\n", ppf_ratio);
+            double ppf_ratio = hep_ppf / pf_analytic;
+            PRINT0("Ratio of partial partition to full partition function: %.5e\n\n", ppf_ratio);
     
-        params->partial_partition_function_ratio = ppf_ratio; 
-    }
+            params->partial_partition_function_ratio = ppf_ratio;
+        }
 
-    PRINT0("\n\n"); 
-    PRINT0("Running preliminary calculation of M0 to test the sampler and dipole function...\n");
-    PRINT0("The estimate will be based on %zu points\n\n", params->initialM0_npoints); 
-    
-    double prelim_M0, prelim_M0std;
-    mpi_calculate_M0(ms, params, Temperature, &prelim_M0, &prelim_M0std);
-    PRINT0("M0 = %.10e +/- %.10e [%.10e ... %.10e]\n", prelim_M0, prelim_M0std, prelim_M0 - prelim_M0std, prelim_M0 + prelim_M0std);
-    PRINT0("Error: %.3f%%\n\n", prelim_M0std/prelim_M0 * 100.0);
-    
-    double prelim_M2, prelim_M2std; 
-    mpi_calculate_M2(ms, params, Temperature, &prelim_M2, &prelim_M2std);
-    PRINT0("M2 = %.10e +/- %.10e [%.10e ... %.10e]\n", prelim_M2, prelim_M2std, prelim_M2 - prelim_M2std, prelim_M2 + prelim_M2std);
-    PRINT0("Error: %.3f%%\n\n", prelim_M2std/prelim_M2 * 100.0);
+        if (params->initialM0_npoints > 0) {
+            PRINT0("\n\n");
+            PRINT0("Running preliminary calculation of M0 to test the sampler and dipole function...\n");
+            PRINT0("The estimate will be based on %zu points\n\n", params->initialM0_npoints);
+
+            double prelim_M0std;
+            mpi_calculate_M0(ms, params, Temperature, &prelim_M0, &prelim_M0std);
+            PRINT0("M0 = %.10e +/- %.10e [%.10e ... %.10e]\n", prelim_M0, prelim_M0std, prelim_M0 - prelim_M0std, prelim_M0 + prelim_M0std);
+            PRINT0("Error: %.3f%%\n\n", prelim_M0std/prelim_M0 * 100.0);
+        }
+
+        if (params->initialM2_npoints > 0) {
+            double prelim_M2std;
+            mpi_calculate_M2(ms, params, Temperature, &prelim_M2, &prelim_M2std);
+            PRINT0("M2 = %.10e +/- %.10e [%.10e ... %.10e]\n", prelim_M2, prelim_M2std, prelim_M2 - prelim_M2std, prelim_M2 + prelim_M2std);
+            PRINT0("Error: %.3f%%\n\n", prelim_M2std/prelim_M2 * 100.0);
+        }
+    }
 
     // saving the state of the arena before the start of any iterations
     // so we could clean up the memory reserved during each iteration
@@ -3865,6 +4057,14 @@ if (_wrank > 0) {
                 assert(false);
             }
 
+            // Clear every attempt, including after a failed or rejected trajectory.
+            if (params->translational_envelope) {
+                memset(envelope, 0, nchannels * nfft * sizeof(double));
+            } else {
+                memset(dipx, 0, nfft * sizeof(double));
+                memset(dipy, 0, nfft * sizeof(double));
+                memset(dipz, 0, nfft * sizeof(double));
+            }
             double pr_mu = -ms->intermolecular_qp[IPR] / ms->mu;
            
             Array qp0 = arena_create_array(&a, ms->QP_SIZE);
@@ -3890,7 +4090,7 @@ if (_wrank > 0) {
                 
             double trajectory_weight = 1.0;
 
-            {
+            if (ms->m1.t != ATOM) {
                 Monomer *m = &ms->m1;
 
                 double jini[3];
@@ -3951,6 +4151,8 @@ if (_wrank > 0) {
                 }
             }
             
+            record_angular_momentum_histogram(&ms->m2, &ms->m2.jini_histogram);
+
             // flag to update the inertia tensor based on the angular momentum when the requantization is turned on
             bool is_requantization_enabled_this_step = false;
             
@@ -4017,27 +4219,44 @@ if (_wrank > 0) {
                     }
                 }
 
-                double dipt[3];
                 extract_q_and_write_into_ms(ms);
-                (*dipole_1)(ms->intermediate_q, dipt);
-                
-                if (isnan(dipt[0]) || isnan(dipt[1]) || isnan(dipt[2])) {
-                    printf("ERROR: one of the components of the dipole is corrupted!\n");
-                    printf("The initial phase-point for broken trajectory is:\n");
-
-                    Array qp = arena_create_array(&a, ms->QP_SIZE);
-                    get_qp_from_ms(ms, &qp);
-                    for (size_t i = 0; i < ms->QP_SIZE; ++i) {
-                        printf("%.10e ", qp.data[i]);
+                if (params->translational_envelope) {
+                    // A callback that fails to write a channel must not reuse
+                    // values from an earlier point on this trajectory.
+                    for (size_t k = 0; k < nchannels; ++k) envelope_sample[k] = NAN;
+                    int envelope_status = params->envelope_callback(ms->intermediate_q, nchannels, envelope_sample);
+                    if (envelope_status != 0) {
+                        hawaii_fatal("Envelope callback failed with status %d at trajectory sample %zu",
+                                     envelope_status, step_counter);
                     }
-                    printf("\n");
+                    for (size_t k = 0; k < nchannels; ++k) {
+                        if (!isfinite(envelope_sample[k])) {
+                            hawaii_fatal("Envelope callback returned a nonfinite value for channel %zu at sample %zu",
+                                         k, step_counter);
+                        }
+                        envelope[k * nfft + step_counter] = envelope_sample[k];
+                    }
+                } else {
+                    double dipt[3];
+                    (*dipole_1)(ms->intermediate_q, dipt);
+                    if (isnan(dipt[0]) || isnan(dipt[1]) || isnan(dipt[2])) {
+                        printf("ERROR: one of the components of the dipole is corrupted!\n");
+                        printf("The initial phase-point for broken trajectory is:\n");
 
-                    continue; 
+                        Array qp = arena_create_array(&a, ms->QP_SIZE);
+                        get_qp_from_ms(ms, &qp);
+                        for (size_t i = 0; i < ms->QP_SIZE; ++i) {
+                            printf("%.10e ", qp.data[i]);
+                        }
+                        printf("\n");
+
+                        continue;
+                    }
+
+                    dipx[step_counter] = dipt[0];
+                    dipy[step_counter] = dipt[1];
+                    dipz[step_counter] = dipt[2];
                 }
-
-                dipx[step_counter] = dipt[0];
-                dipy[step_counter] = dipt[1];
-                dipz[step_counter] = dipt[2];
 
                 //printf("%zu: t = %.2f, R = %.3e\n", step_counter, t, ms->intermolecular_qp[IR]);
                 // printf("t = %.2f, R = %.3e, dipx = %.3e, dipy = %.3e, dipz = %.3e\n", t, ms->intermolecular_qp[IR], dipx[step_counter], dipy[step_counter], dipz[step_counter]); 
@@ -4063,7 +4282,7 @@ if (_wrank > 0) {
                 }
             }
                 
-            {
+            if (ms->m1.t != ATOM) {
                 // this call is probably not needed and performed just in case
                 trajectory_apply_requantization(&traj);
 
@@ -4083,6 +4302,8 @@ if (_wrank > 0) {
                 }
             }
                             
+            record_angular_momentum_histogram(&ms->m2, &ms->m2.jfin_histogram);
+
             if (ms->m1.nswitch_histogram.is_allocated) {
                 if (ms->m1.req_switch_counter > ms->m1.nswitch_histogram.h->range[ms->m1.nswitch_histogram.h->n]) {
                     ms->m1.nswitch_histogram.h = gsl_histogram_extend_right(ms->m1.nswitch_histogram.h, 
@@ -4160,27 +4381,31 @@ if (_wrank > 0) {
             }
 
 
-            // Here we chose to apply apodization procedure to dipole time-dependence
-            // TODO: should we make it customizable? 
-            kaiser_apodization((Array){.data = dipx, .n = params->MaxTrajectoryLength}, params->sampling_time);
-            kaiser_apodization((Array){.data = dipy, .n = params->MaxTrajectoryLength}, params->sampling_time);
-            kaiser_apodization((Array){.data = dipz, .n = params->MaxTrajectoryLength}, params->sampling_time);
-            
-            gsl_fft_real_radix2_transform(dipx, 1, params->MaxTrajectoryLength);
-            gsl_fft_real_radix2_transform(dipy, 1, params->MaxTrajectoryLength);
-            gsl_fft_real_radix2_transform(dipz, 1, params->MaxTrajectoryLength);
-
-            gsl_fft_square(dipx, params->MaxTrajectoryLength);
-            gsl_fft_square(dipy, params->MaxTrajectoryLength);
-            gsl_fft_square(dipz, params->MaxTrajectoryLength);
+            if (params->translational_envelope) {
+                for (size_t k = 0; k < nchannels; ++k) {
+                    double *channel = envelope + k * nfft;
+                    ChannelPower power;
+                    transform_channel_power(channel, nfft, params->sampling_time, params->envelope_window,
+                                            params->envelope_diagnostics ? &power : NULL);
+                    if (params->envelope_diagnostics) {
+                        diagnostic_raw += pr_mu * power.raw * trajectory_weight;
+                        diagnostic_windowed += pr_mu * power.windowed * trajectory_weight;
+                        diagnostic_fft += pr_mu * power.fft / nfft * trajectory_weight;
+                    }
+                    for (size_t i = 0; i < frequency_array_length; ++i) {
+                        sf_iter.data[i] += SF_COEFF * pr_mu * channel[i] * trajectory_weight;
+                    }
+                }
+            } else {
+                transform_channel_power(dipx, nfft, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
+                transform_channel_power(dipy, nfft, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
+                transform_channel_power(dipz, nfft, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
               
-            for (size_t i = 0; i < frequency_array_length; ++i) {
-                sf_iter.data[i] += SF_COEFF * pr_mu * (dipx[i] + dipy[i] + dipz[i]) * trajectory_weight;
-            }
+                for (size_t i = 0; i < frequency_array_length; ++i) {
+                    sf_iter.data[i] += SF_COEFF * pr_mu * (dipx[i] + dipy[i] + dipz[i]) * trajectory_weight;
+                }
 
-            memset(dipx, 0, params->MaxTrajectoryLength * sizeof(double)); 
-            memset(dipy, 0, params->MaxTrajectoryLength * sizeof(double)); 
-            memset(dipz, 0, params->MaxTrajectoryLength * sizeof(double)); 
+            }
 
             traj_counter++;
           } 
@@ -4192,13 +4417,10 @@ if (_wrank > 0) {
               send_histogram_and_reset(ms->m1.nswitch_histogram.h);
           } 
               
-          MPI_Send(&ms->m1.jini_histogram->n, 1, MPI_INT, 0, 0, MPI_COMM_WORLD);
-          MPI_Send(ms->m1.jini_histogram->bin, ms->m1.jini_histogram->n, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
-          gsl_histogram_reset(ms->m1.jini_histogram);
-          
-          MPI_Send(&ms->m1.jfin_histogram->n, 1, MPI_INT, 0, 0, MPI_COMM_WORLD);
-          MPI_Send(ms->m1.jfin_histogram->bin, ms->m1.jfin_histogram->n, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
-          gsl_histogram_reset(ms->m1.jfin_histogram);
+          if (ms->m1.jini_histogram != NULL) send_histogram_and_reset(ms->m1.jini_histogram);
+          if (ms->m1.jfin_histogram != NULL) send_histogram_and_reset(ms->m1.jfin_histogram);
+          if (ms->m2.jini_histogram != NULL) send_histogram_and_reset(ms->m2.jini_histogram);
+          if (ms->m2.jfin_histogram != NULL) send_histogram_and_reset(ms->m2.jfin_histogram);
 
           if (params->average_time_between_collisions > 0) {
               MPI_Send(&R_histogram->n, 1, MPI_INT, 0, 0, MPI_COMM_WORLD);
@@ -4227,8 +4449,18 @@ if (_wrank > 0) {
                   recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m1.nswitch_histogram.h);
               }
                   
-              recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m1.jini_histogram);
-              recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m1.jfin_histogram);
+              if (ms->m1.jini_histogram != NULL) {
+                  recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m1.jini_histogram);
+              }
+              if (ms->m1.jfin_histogram != NULL) {
+                  recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m1.jfin_histogram);
+              }
+              if (ms->m2.jini_histogram != NULL) {
+                  recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m2.jini_histogram);
+              }
+              if (ms->m2.jfin_histogram != NULL) {
+                  recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m2.jfin_histogram);
+              }
 
               if (params->average_time_between_collisions > 0) {
                   recv_histogram_and_append(&a, status.MPI_SOURCE, &R_histogram);
@@ -4309,8 +4541,20 @@ if (_wrank > 0) {
 
           ms->temp_rawtime = current_rawtime;
 
-          printf("M0 ESTIMATE FROM SF: %.5e, PRELIMINARY M0 ESTIMATE: %.5e, diff: %.3f%%\n",   M0_est, prelim_M0, (M0_est - prelim_M0)/prelim_M0*100.0);
-          printf("M2 ESTIMATE FROM SF: %.5e, PRELIMINARY M2 ESTIMATE: %.5e, diff: %.3f%%\n\n", M2_est, prelim_M2, (M2_est - prelim_M2)/prelim_M2*100.0);
+          if (params->translational_envelope) {
+              printf("ENVELOPE M0 ESTIMATE FROM SF: %.5e, M2 ESTIMATE FROM SF: %.5e\n\n", M0_est, M2_est);
+          } else {
+              if (params->initialM0_npoints > 0) {
+                  printf("M0 ESTIMATE FROM SF: %.5e, PRELIMINARY M0 ESTIMATE: %.5e, diff: %.3f%%\n", M0_est, prelim_M0, (M0_est - prelim_M0)/prelim_M0*100.0);
+              } else {
+                  printf("M0 ESTIMATE FROM SF: %.5e\n", M0_est);
+              }
+              if (params->initialM2_npoints > 0) {
+                  printf("M2 ESTIMATE FROM SF: %.5e, PRELIMINARY M2 ESTIMATE: %.5e, diff: %.3f%%\n\n", M2_est, prelim_M2, (M2_est - prelim_M2)/prelim_M2*100.0);
+              } else {
+                  printf("M2 ESTIMATE FROM SF: %.5e\n\n", M2_est);
+              }
+          }
 
           write_spectral_function_ext(fp, sf_total);
 
@@ -4323,6 +4567,15 @@ if (_wrank > 0) {
     if (gsl_rng_state != NULL) gsl_rng_free(gsl_rng_state);
     if (R_histogram != NULL) gsl_histogram_free(R_histogram);
 
+    if (params->translational_envelope && params->envelope_diagnostics) {
+        printf("ENVELOPE_DIAGNOSTIC {\"rank\":%d,\"channels\":%zu,\"raw_power\":%.17g,"
+               "\"windowed_power\":%.17g,\"fft_power\":%.17g,\"M0_conversion_per_trajectory\":%.17g,\"window\":\"%s\"}\n",
+               _wrank, nchannels, diagnostic_raw, diagnostic_windowed, diagnostic_fft,
+               SF_COEFF * Moment_SF_Coeff / (LightSpeed_cm * ATU * params->sampling_time),
+               params->envelope_window == ENVELOPE_WINDOW_KAISER ? "kaiser" : "none");
+    }
+    free(envelope_sample);
+    free(envelope);
     free(dipx);
     free(dipy);
     free(dipz);    
@@ -4973,17 +5226,9 @@ if (_wrank > 0) {
                 gsl_histogram_increment(R_histogram, ms->intermolecular_qp[IR]);
             }
 
-            kaiser_apodization((Array){.data = dipx, .n = params->MaxTrajectoryLength}, params->sampling_time);
-            kaiser_apodization((Array){.data = dipy, .n = params->MaxTrajectoryLength}, params->sampling_time);
-            kaiser_apodization((Array){.data = dipz, .n = params->MaxTrajectoryLength}, params->sampling_time);
-
-            gsl_fft_real_radix2_transform(dipx, 1, params->MaxTrajectoryLength);
-            gsl_fft_real_radix2_transform(dipy, 1, params->MaxTrajectoryLength);
-            gsl_fft_real_radix2_transform(dipz, 1, params->MaxTrajectoryLength);
-
-            gsl_fft_square(dipx, params->MaxTrajectoryLength);
-            gsl_fft_square(dipy, params->MaxTrajectoryLength);
-            gsl_fft_square(dipz, params->MaxTrajectoryLength);
+            transform_channel_power(dipx, params->MaxTrajectoryLength, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
+            transform_channel_power(dipy, params->MaxTrajectoryLength, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
+            transform_channel_power(dipz, params->MaxTrajectoryLength, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
 
 
             for (size_t i = 0; i < frequency_array_length; ++i) {

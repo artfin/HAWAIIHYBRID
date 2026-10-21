@@ -1,4 +1,4 @@
-#include "ai_ids_ch4_co2.hpp"
+#include "ai_ids_ch4_co2_lib.hpp"
 #include "../src/angles_handler.hpp"
 
 #define NLAB 8

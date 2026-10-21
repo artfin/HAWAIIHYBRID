@@ -1,0 +1,66 @@
+{
+  "source_repository": "Barbera",
+  "source_commit": "77c136a36936b0ea0cd1c42b09853618157ab78f",
+  "files": [
+    {
+      "source": "src/h2_ar/surface.h",
+      "target": "PES-IDS/h2ar-isotropic/surface.h",
+      "sha256": "11287ca98288af4dad92392998de34fe7056dd49d7f77e1c27f76982e277bda8"
+    },
+    {
+      "source": "src/h2_ar/hawaii_pes.c",
+      "target": "PES-IDS/h2ar-isotropic/hawaii_pes.c",
+      "sha256": "220cbd40dfe2440fc524620bf238ebeeffe8991bbfef9add26118a84693194a4"
+    },
+    {
+      "source": "src/h2_ar/hawaii_dipole.cpp",
+      "target": "PES-IDS/h2ar-isotropic/hawaii_dipole.cpp",
+      "sha256": "95b895b3b2ffd5ce1cff4b843108a5fdc29351f6353f6de9f35e226b5e03d71f"
+    },
+    {
+      "source": "src/h2_ar/translational23.h",
+      "target": "PES-IDS/h2ar-isotropic/translational23.h",
+      "sha256": "986cd4ba3a4215d6a839ea91ba609db3cba3ee4d9053a9a6c849088591140de6"
+    },
+    {
+      "source": "src/h2_ar/translational_components.h",
+      "target": "PES-IDS/h2ar-isotropic/translational_components.h",
+      "sha256": "e4a71460048d7af8b995d19c79d58e2b5260039b1acbab177a704b1e54153c12"
+    },
+    {
+      "source": "src/h2_ar/correlation/observable.c",
+      "target": "PES-IDS/h2ar-isotropic/correlation/observable.c",
+      "sha256": "eed71c90c28a900fb37818f3f4b69b66ea9a5fc905a7b24e0166a7837c7ebc3e"
+    },
+    {
+      "source": "src/h2_ar/correlation/observable23.c",
+      "target": "PES-IDS/h2ar-isotropic/correlation/observable23.c",
+      "sha256": "8f2d258b46ccf24ff06736fa8bf6874e9f7588490e2a6e307c13c7e26a856dad"
+    },
+    {
+      "source": "src/h2_ar/vendor/ai_pes_h2ar_leroy.c",
+      "target": "PES-IDS/h2ar-isotropic/vendor/ai_pes_h2ar_leroy.c",
+      "sha256": "a2ae09638aae8a032c926e592683a377eaeb1b51fbadccc5fa0c285ec11e8b42"
+    },
+    {
+      "source": "src/h2_ar/vendor/ai_pes_h2ar_leroy.h",
+      "target": "PES-IDS/h2ar-isotropic/vendor/ai_pes_h2ar_leroy.h",
+      "sha256": "2eee53cf2b808707d0fc87364e823eea42bcda4cd69a35c6377974f96776b27c"
+    },
+    {
+      "source": "src/h2_ar/vendor/ai_ids_h2ar_meyer.cpp",
+      "target": "PES-IDS/h2ar-isotropic/vendor/ai_ids_h2ar_meyer.cpp",
+      "sha256": "519002698f2293efcaf207d415af83ada9792a1ac27f305589117783bd01bf8a"
+    },
+    {
+      "source": "src/h2_ar/vendor/ai_ids_h2ar_meyer.hpp",
+      "target": "PES-IDS/h2ar-isotropic/vendor/ai_ids_h2ar_meyer.hpp",
+      "sha256": "e797287b21c3569eae67a392b10a1b919c0f2aa73a49753bb64c81ea715eef74"
+    },
+    {
+      "source": "src/h2_ar/vendor/constants.h",
+      "target": "PES-IDS/h2ar-isotropic/vendor/constants.h",
+      "sha256": "c95419d3a6f440fd499991389e3476cbfe35e9ced9f3d458f701146b486dfb08"
+    }
+  ]
+}

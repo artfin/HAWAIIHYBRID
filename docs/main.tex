@@ -127,6 +127,35 @@ where the absorption coefficient is
 %
 and $\rho_1$ and $\rho_2$ are gas densities in mixture. We will express the binary absorption coefficient as per convention in cm$^{-1}$Amagat$^{-2}$.
 
+\section{Running the test suite}
+
+Build and run the unified test harness from the repository root:
+\begin{verbatim}
+make hawaii_test.exe
+./hawaii_test.exe -replay
+\end{verbatim}
+The Makefile builds the required driver, model libraries, and test adapters;
+all test execution goes through \texttt{hawaii\_test.exe}. There is no
+\texttt{make test} target. The harness includes recorded configuration tests,
+MPI envelope and correlation-checkpoint regressions, H$_2$--Ar numerical and
+ABI checks, and the legacy CO$_2$--Ar example checks.
+
+Use \texttt{-list} to see registered names and \texttt{-replay NAME ...} to run
+a selection. For example:
+\begin{verbatim}
+./hawaii_test.exe -replay translational-envelopes correlation-checkpoints
+\end{verbatim}
+A failed assertion, mismatched or missing recorded output, unknown test name,
+or timeout produces a nonzero exit status. The \texttt{-record} and
+\texttt{-diff} operations apply only to configuration snapshots, not numerical
+suites. The configurations \texttt{convert-cf-to-sf.conf} and
+\texttt{smooth.conf} validate four and one successful numerical \texttt{CMP}
+comparisons respectively, together with successful processing completion,
+instead of comparing diagnostic logs. Their numerical tolerances are unchanged;
+use \texttt{-replay} for these tests. Numerical regression artifacts are retained in temporary directories
+whose paths are printed during execution. MPI cases require a working local
+MPI launcher; Python is not required by the test suite.
+
 \section{Input file format}
 \label{sec:input-file-format}
 
@@ -221,7 +250,7 @@ Here we provide a detailed description of keywords handled in the \texttt{INPUT}
 \texttt{\#4. SO\_POTENTIAL} specifies a double-quoted string path to a dynamic library containing the required symbols \texttt{double pes\_lab(double* )} and \texttt{void dpes\_lab(double*, double*)}. Missing symbols trigger immediate termination. Functions \texttt{pes\_lab} and \texttt{dpes\_lab} operate on laboratory-frame coordinates and compute the potential energy and its derivative (outputted through the second pointer), respectively. If present, a symbol \texttt{void pes\_init(void)} will be executed before any calls \texttt{pes\_lab} and \texttt{dpes\_lab} will be issued, enabling library initialization (e.g., loading the parameters from file). The reserved value \texttt{"GENERATE:ZERO"} (with \texttt{"ZERO"} accepted as a shorthand) asks the driver to generate and compile a zero-valued PES in the project directory. The generated derivative has the coordinate count implied by the two \texttt{MONOMER} blocks. This mode requires a C compiler available as \texttt{cc} in \texttt{PATH}. \\
 
 \noindent
-\texttt{\#5a. SO\_DIPOLE} specifies a double-quoted string path to a dynamic library implementing the required symbol \texttt{void dipole\_lab(double *, double [3])}, which computes laboratory-frame dipole moment components from input coordinates in the laboratory frame of reference. Missing symbol trigger immediate termination. The loaded function is assigned to \texttt{dipole\_1} and \texttt{dipole\_2}, enabling calculation of autocorrelation functions. if present, a symbol \texttt{void dipole\_init(void)} will be executed before any calls \texttt{dipole\_lab} will be issued, enabling library initialization. This setting  is equivalent to assigning the same path to both \texttt{SO\_DIPOLE.1} and \texttt{SO\_DIPOLE.2}. \\
+\texttt{\#5a. SO\_DIPOLE} specifies a double-quoted string path to a dynamic library implementing the required symbol \texttt{void dipole\_lab(double *, double [3])}, which computes laboratory-frame dipole moment components from input coordinates in the laboratory frame of reference. Missing symbol trigger immediate termination. The loaded function is assigned to \texttt{dipole\_1} and \texttt{dipole\_2}, enabling calculation of autocorrelation functions. The optional hook \texttt{void dipole\_init(bool log)} is called once per distinct loaded library on each MPI rank before evaluation, with \texttt{log = true} only on rank zero. The optional hook \texttt{void dipole\_free(void)} is called once on normal completion before the driver releases its library reference and finalizes MPI. Paths resolving to the same loaded library, including symlinks, share these hooks. The \texttt{-check} option resolves symbols without calling hooks. This setting  is equivalent to assigning the same path to both \texttt{SO\_DIPOLE.1} and \texttt{SO\_DIPOLE.2}. \\
 
 \noindent
 \texttt{\#5b, c. SO\_DIPOLE.1, SO\_DIPOLE.2} specify independent paths to dipole function implementations as dynamic libraries. The required and optional symbols match those mentioned in \texttt{\#5.a}. Setting these paths to different dynamic libraries enables the calculation of mixed correlation correlation. \\ 
@@ -697,7 +726,7 @@ Function \recttext{\texttt{find\_closest\_half\_integer}} \vspace*{-0.25em}
 \begin{longtable}{lp{15cm}}
     Call & \texttt{double find\_closest\_half\_integer(j);} \\
     Arguments & \texttt{double j} \\
-    Description & Requantizes a given value of the angular momentum to the nearest half-integer, effectively rounding to the closest value of the form (0, 1.5, 2.5, 3.5...). Note that 0.5 is skipped to represent the S-band rotational structure of the homonuclear diatomics (see Sokolov coursework).  
+    Description & Requantizes a given angular momentum to the nearest value in the set (0, 0.5, 1.5, 2.5, 3.5...), with ties rounded upward. The earlier convention excluding 0.5 represented a particular homonuclear S-band model; it is not the common-engine rule. Translational-envelope selection does not change this mapping, and ATOM/ATOM calculations do not invoke rotor requantization.
 \end{longtable} 
 
 

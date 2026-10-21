@@ -187,7 +187,12 @@ extern FILE *_logfile;              ///< When non-NULL, logging macros mirror ou
 extern "C" {
 #endif
 
-#define MONOMER_COUNT 6 
+/* Report a fatal error on the failing rank, flush stderr and any open log,
+ * and abort active MPI execution (or exit in serial/before init/after finalize).
+ */
+void hawaii_fatal(const char *format, ...);
+
+#define MONOMER_COUNT 6
 #define MODULO_BASE 100
  /**
   * @enum MonomerType
@@ -361,6 +366,21 @@ typedef enum {
     IDENTICAL_MONOMERS_NO,        ///< Explicitly set to false by the user.
 } IdenticalMonomersSetting;
 
+/* A model supplies all real channels of the translational observable.
+ * Return zero on success; reject unsupported channel counts before writing.
+ * Coordinates use the same layout/units as the PES callback; output uses
+ * atomic dipole units. The engine sums channel powers without extra weights.
+ * Optional C exports: void envelope_init(bool log), void envelope_free(void).
+ * The driver initializes each rank before evaluation (log is true on rank 0)
+ * and calls cleanup before unloading on normal completion; -check skips hooks.
+ */
+typedef int (*envelopePtr)(const double *q, size_t channels, double *out);
+
+typedef enum {
+    ENVELOPE_WINDOW_KAISER = 0,
+    ENVELOPE_WINDOW_NONE,
+} EnvelopeWindow;
+
 typedef struct {
     PairState ps;
     CalculationType calculation_type;
@@ -417,6 +437,11 @@ typedef struct {
 
     /* pr/mu spectral function calculation ONLY */   
     const char *sf_filename;
+    bool translational_envelope; // false: Cartesian dipole; true: model-supplied channels
+    size_t envelope_channels;
+    EnvelopeWindow envelope_window; // zero initialization preserves Kaiser default
+    bool envelope_diagnostics;
+    envelopePtr envelope_callback; // loaded by the driver from SO_ENVELOPE
     double ApproximateFrequencyMax; // cm-1
     double R0; // initial distance, a.u. 
     double average_time_between_collisions; // a.t.u.
@@ -541,9 +566,11 @@ typedef void (*dipolePtr)(double*, double[3]);
 extern dipolePtr dipole_1;
 extern dipolePtr dipole_2;
 
+/* Optional C exports: dipole_init(bool log), dipole_free(void). The driver
+ * owns their lifecycle once per distinct loaded library on each MPI rank.
+ */
+typedef void (*dipoleInit)(bool log);
 typedef void (*dipoleFree)(void);
-extern dipoleFree free_dipole_1;
-extern dipoleFree free_dipole_2;
 
 /** 
  * \typedef pesPtr 

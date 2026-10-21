@@ -1,0 +1,41 @@
+# Build-only rules. All execution is registered in hawaii_test.exe.
+TEST_SUPPORT := build/test-support
+REGRESSION_OBJECTS := $(addprefix $(TEST_SUPPORT)/,registry.o envelopes.o dipoles.o checkpoints.o model_correlation.o)
+ENVELOPE_TEST_LIBS := $(addprefix $(TEST_SUPPORT)/,valid1.so valid2.so valid3.so valid5.so nan.so missing.so rotors.so lifecycle.so)
+DIPOLE_HOOK_LIBS := $(addprefix $(TEST_SUPPORT)/,dipole1.so dipole2.so)
+DIPOLE_TEST_LIBS := $(DIPOLE_HOOK_LIBS) $(TEST_SUPPORT)/dipole-free-only.so $(TEST_SUPPORT)/dipole-pes5.so
+
+$(TEST_SUPPORT):
+	mkdir -p $@
+
+build/hawaii_test.o: src/hawaii_test.c tests/support/registry.h Makefile tests/support/Makefile | build
+	$(CC) $(FLAGS) -isystem ./thirdparty/ -MMD -MP -c $< -o $@
+
+$(TEST_SUPPORT)/%.o: tests/support/%.cpp tests/support/Makefile Makefile $(wildcard Makefile.config) | $(TEST_SUPPORT)
+	$(CXX) -std=c++17 $(FLAGS) $(CPPFLAGS) $(INC_EIGEN) $(INC_GSL) -MMD -MP -c $< -o $@
+
+$(TEST_SUPPORT)/valid%.so: tests/support/envelope_adapter.c tests/support/Makefile | $(TEST_SUPPORT)
+	$(CC) $(FLAGS) $(CPPFLAGS) -std=c11 -fPIC -shared -DCHANNELS=$* $< -lm -o $@
+$(TEST_SUPPORT)/nan.so: tests/support/envelope_adapter.c tests/support/Makefile | $(TEST_SUPPORT)
+	$(CC) $(FLAGS) $(CPPFLAGS) -std=c11 -fPIC -shared -DNONFINITE_ENVELOPE $< -lm -o $@
+$(TEST_SUPPORT)/missing.so: tests/support/envelope_adapter.c tests/support/Makefile | $(TEST_SUPPORT)
+	$(CC) $(FLAGS) $(CPPFLAGS) -std=c11 -fPIC -shared -DOMIT_ENVELOPE $< -lm -o $@
+$(TEST_SUPPORT)/rotors.so: tests/support/envelope_adapter.c tests/support/Makefile | $(TEST_SUPPORT)
+	$(CC) $(FLAGS) $(CPPFLAGS) -std=c11 -fPIC -shared -DCHANNELS=5 -DQ_SIZE=7 $< -lm -o $@
+$(TEST_SUPPORT)/lifecycle.so: tests/support/envelope_lifecycle.c tests/support/Makefile | $(TEST_SUPPORT)
+	$(MPICC) $(FLAGS) $(CPPFLAGS) -std=c11 -fPIC -shared $< -lm -o $@
+$(DIPOLE_HOOK_LIBS): $(TEST_SUPPORT)/dipole%.so: tests/support/dipole_adapter.c tests/support/Makefile | $(TEST_SUPPORT)
+	$(MPICC) $(FLAGS) $(CPPFLAGS) -std=c11 -fPIC -shared -DDIPOLE_ID=$* $< -lm -o $@
+$(TEST_SUPPORT)/dipole-free-only.so: tests/support/dipole_adapter.c tests/support/Makefile | $(TEST_SUPPORT)
+	$(MPICC) $(FLAGS) $(CPPFLAGS) -std=c11 -fPIC -shared -DDIPOLE_ID=3 -DDIPOLE_NO_INIT $< -lm -o $@
+$(TEST_SUPPORT)/dipole-pes5.so: tests/support/envelope_adapter.c tests/support/Makefile | $(TEST_SUPPORT)
+	$(CC) $(FLAGS) $(CPPFLAGS) -std=c11 -fPIC -shared -DQ_SIZE=5 $< -lm -o $@
+$(TEST_SUPPORT)/correlation.so: tests/support/correlation_adapter.c tests/support/Makefile | $(TEST_SUPPORT)
+	$(CC) $(FLAGS) $(CPPFLAGS) -std=c11 -fPIC -shared $< -lm -ldl -o $@
+
+hawaii_test.exe: build/hawaii_test.o $(REGRESSION_OBJECTS) $(H2AR_TEST_OBJECTS) $(H2AR_OBJ)/meyer.o \
+    driver.exe $(H2AR_CORRELATION_LIBS) $(H2AR_PRMU_LIBS) $(ENVELOPE_TEST_LIBS) $(DIPOLE_TEST_LIBS) $(TEST_SUPPORT)/correlation.so \
+    examples/phase_space_integration_co2_ar.exe examples/trajectory_co2_ar.exe
+	$(CXX) $(filter %.o,$^) $(LDFLAGS) $(LIB_GSL) -lm -ldl -o $@
+
+-include $(wildcard $(TEST_SUPPORT)/*.d)

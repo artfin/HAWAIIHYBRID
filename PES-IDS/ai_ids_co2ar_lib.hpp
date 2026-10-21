@@ -2,7 +2,8 @@
 #define AI_IDS_CO2AR_LIB_HPP_
 
 extern "C" {
-    void dipole_init();
+    // Driver ABI; the default preserves standalone C++ calls without arguments.
+    void dipole_init(bool log = true);
     void dipole_lab(double *q, double diplab[3]);
 }
 

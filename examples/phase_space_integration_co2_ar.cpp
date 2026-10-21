@@ -10,7 +10,7 @@ int main()
     pes_init();
     dipole_init();
     pes = pes_lab;
-    dipole = dipole_lab;
+    dipole_1 = dipole_2 = dipole_lab;
 
     double MU = m_CO2 * m_Ar / (m_CO2 + m_Ar); 
     double I1[2] = {II_CO2, II_CO2};

@@ -6,10 +6,10 @@
 #include <gsl/gsl_sf_legendre.h>
 
 extern "C" {
-    void dipole_init();
-    void dipole_free();
+    // Driver ABI; the default preserves standalone C++ calls without arguments.
+    void dipole_init(bool log = true);
+    void dipole_free(void);
     void dipole_vector(double *q, double dip[3]);
 }
 
 #endif // AI_IDS_CH4CO2_H_
-

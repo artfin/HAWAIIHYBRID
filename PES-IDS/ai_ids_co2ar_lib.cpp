@@ -1,11 +1,13 @@
+#include "ai_ids_co2ar_lib.hpp"
 #include "ai_ids_co2ar.hpp"
 #include "angles_handler.hpp"
 
 static AI_IDS_co2_ar co2_ar_ids;
 
 extern "C" {
-void dipole_init()
+void dipole_init(bool log)
 {
+    (void)log; // This adapter has no initialization messages.
     co2_ar_ids.init();
 }
 

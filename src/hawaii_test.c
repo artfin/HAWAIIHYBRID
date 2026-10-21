@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include "../tests/support/registry.h"
 
 #define NOB_STRIP_PREFIX
 #define NOB_IMPLEMENTATION
@@ -20,16 +21,19 @@
 typedef enum {
     Success,
     Fail,
+    Error,
 } Status;
 
 const char *STATUS_AS_STR[] = {
     [Success] = "Success",
     [Fail]    = "Fail",
+    [Error]   = "Error",
 };
 
 typedef struct {
     const char *name;
     Status run_status; // whether running was successful
+    size_t expected_comparisons; // nonzero: validate CMP results instead of snapshot text
     Status result_status; // whether the result of running was correct 
 } Report;
 
@@ -44,7 +48,7 @@ Report EXPECTED_TESTS_STATUS[] = {
     { .name = "empty-processing.conf",                         .run_status = Success },
     { .name = "read-cf.conf",                                  .run_status = Fail },
     { .name = "read-sf.conf",                                  .run_status = Fail },
-    { .name = "convert-cf-to-sf.conf",                         .run_status = Success },
+    { .name = "convert-cf-to-sf.conf",                         .run_status = Success, .expected_comparisons = 4 },
     { .name = "cf-to-sf-argtype.conf",                         .run_status = Fail },
     { .name = "string-literal.conf",                           .run_status = Fail },
     { .name = "naked-drop.conf",                               .run_status = Fail },
@@ -71,7 +75,7 @@ Report EXPECTED_TESTS_STATUS[] = {
     { .name = "add-spectra.conf",                              .run_status = Success },
     { .name = "dup2.conf",                                     .run_status = Fail },
     { .name = "drop2.conf",                                    .run_status = Fail },
-    { .name = "smooth.conf",                                   .run_status = Success },
+    { .name = "smooth.conf",                                   .run_status = Success, .expected_comparisons = 1 },
     { .name = "inv-d3.conf",                                   .run_status = Success },
     { .name = "inv-d2.conf",                                   .run_status = Success },
     { .name = "swap.conf",                                     .run_status = Success },
@@ -106,18 +110,11 @@ bool remove_directory_recursively(const char *path)
     return walk_dir(path, delete_walk_entry, .post_order = true);
 }
 
-Status run_test(Cmd *cmd, const char *test_name) {
-    cmd_append(cmd, "./driver.exe", "-quiet", temp_sprintf("./tests/%s", test_name));
-    Fd fdout = fd_open_for_write(temp_sprintf("./tests/%s.out.tmp", test_name));
-    bool run_ok = nob_cmd_run_sync_redirect_and_reset(cmd, (Cmd_Redirect) { .fdout = &fdout });
-
-    // Tests that are not PROCESSING tasks make the driver create a project directory for their
-    // output. It holds no expected values (those live in the recorded .out file), so it is
-    // discarded to keep the working tree clean between runs. Such tests are expected to set
-    // PROJECT_NAME to "tests/<test name>.project".
-    remove_directory_recursively(temp_sprintf("./tests/%s.project", test_name));
-
-    return run_ok ? Success : Fail;
+Status run_test(const char *test_name) {
+    int status = regression_snapshot(test_name);
+    if (!remove_directory_recursively(temp_sprintf("./tests/%s.project", test_name)))
+        return Error;
+    return status == 0 ? Success : status >= 125 ? Error : Fail;
 }
 
 void usage(void)
@@ -126,17 +123,6 @@ void usage(void)
     printf("Usage: %s [OPTIONS]\n", flag_program_name());
     printf("  OPTIONS:\n");
     flag_print_options(stdout); 
-}
-
-
-bool test_exists(const char *test_name) 
-{
-    for (size_t j = 0; j < TEST_COUNT; ++j) {
-        if (strcmp(EXPECTED_TESTS_STATUS[j].name, test_name) == 0) return true;
-    }
-
-    printf("ERROR: test '%s' is not found\n", test_name);
-    return false; 
 }
 
 
@@ -173,198 +159,177 @@ void print_reports(Reports *reports) {
     }
 }
 
-void collect_test_reports(Reports *reports)
+// Recorded tests and numerical regressions share one selection and exit status.
+static bool is_configuration(const char *name)
 {
-    Cmd cmd = {0};
-    String_Builder tmp_filename_content = {0};
-    String_Builder out_filename_content = {0};
-
     for (size_t i = 0; i < TEST_COUNT; ++i) {
-        const char *test_name = EXPECTED_TESTS_STATUS[i].name;
-        Report report = {
-            .name = strdup(test_name),
-            .run_status = run_test(&cmd, test_name),
-        };
-
-        const char *tmp_filename = temp_sprintf(TMP_FILENAME_TEMPLATE, test_name);
-        if (!read_entire_file(tmp_filename, &tmp_filename_content)) {
-            printf("ERROR: could not read the file %s\n", tmp_filename);
-            continue;
-        }
-        sb_append_null(&tmp_filename_content);
-
-        const char *out_filename = temp_sprintf(OUT_FILENAME_TEMPLATE, test_name);
-        if (file_exists(out_filename)) {
-            if (!read_entire_file(out_filename, &out_filename_content)) {
-                printf("ERROR: could not read the file %s\n", out_filename);
-                continue;
-            }
-            sb_append_null(&out_filename_content);
-            report.result_status = (strcmp(tmp_filename_content.items, out_filename_content.items) == 0) ? Success : Fail;
-            da_append(reports, report);
-            out_filename_content.count = 0;
-        } else {
-            printf("ERROR: missing expected output file for '%s'\n", test_name);
-        }
-
-        tmp_filename_content.count = 0;
+        if (strcmp(name, EXPECTED_TESTS_STATUS[i].name) == 0) return true;
     }
-
-    sb_free(tmp_filename_content);
-    sb_free(out_filename_content);
+    return false;
 }
 
-void cmd_replay_all() 
+static bool is_regression(const char *name)
 {
-    Reports reports = {0};
-    collect_test_reports(&reports);
-    print_reports(&reports);
+    for (size_t i = 0; i < regression_count(); ++i) {
+        if (strcmp(name, regression_name(i)) == 0) return true;
+    }
+    return false;
 }
 
-void cmd_replay_selected(int rest_argc, char **rest_argv) 
+static size_t expected_comparisons(const char *name)
 {
-    Cmd cmd = {0};
-    String_Builder tmp_filename_content = {0};
-    String_Builder out_filename_content = {0};
-    Reports reports = {0};
-
-    for (int i = 0; i < rest_argc; ++i) {
-        const char *test_name = *rest_argv;
-        rest_argv += 1;
-
-        if (!test_exists(test_name)) continue;
-
-        Status run_status = run_test(&cmd, test_name);
-
-        const char *tmp_filename = temp_sprintf(TMP_FILENAME_TEMPLATE, test_name);
-        if (!read_entire_file(tmp_filename, &tmp_filename_content)) {
-            printf("ERROR: could not read the file %s\n", tmp_filename);
-            continue;
-        }
-        sb_append_null(&tmp_filename_content);
-
-        printf("%s", tmp_filename_content.items);
-
-        Report report = {
-            .name = strdup(test_name),
-            .run_status = run_status,
-        };
-
-        const char *out_filename = temp_sprintf(OUT_FILENAME_TEMPLATE, test_name);
-        if (file_exists(out_filename)) {
-            if (!read_entire_file(out_filename, &out_filename_content)) {
-                printf("ERROR: could not read the file %s\n", out_filename);
-                continue;
-            }
-            sb_append_null(&out_filename_content);
-            report.result_status = (strcmp(tmp_filename_content.items, out_filename_content.items) == 0) ? Success : Fail;
-            out_filename_content.count = 0;
-        } else {
-            printf("ERROR: missing expected output file for '%s'\n", test_name);
-        }
-
-        da_append(&reports, report);
-        tmp_filename_content.count = 0;
+    for (size_t i = 0; i < TEST_COUNT; ++i) {
+        if (strcmp(name, EXPECTED_TESTS_STATUS[i].name) == 0)
+            return EXPECTED_TESTS_STATUS[i].expected_comparisons;
     }
-
-    sb_free(tmp_filename_content);
-    sb_free(out_filename_content);
-
-    print_reports(&reports);
+    return 0;
 }
 
-void cmd_record(int rest_argc, char **rest_argv) {
-    if (rest_argc == 0) {
-        printf("ERROR: no test names are provided to record\n");
-        exit(1);
+// These configurations already compare their numerical results with reference
+// spectra using CMP's tolerances. Validate every comparison, since a later CMP
+// can overwrite the driver's return code after an earlier comparison failed.
+static bool validate_comparisons(const char *name, String_Builder *output, size_t expected)
+{
+    sb_append_null(output);
+    size_t commands = 0, passed = 0, completed = 0;
+    bool failed = false;
+    char *save = NULL;
+    for (char *line = strtok_r(output->items, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        while (*line == ' ' || *line == '\t') ++line;
+        size_t length = strlen(line);
+        while (length && (line[length-1] == ' ' || line[length-1] == '\r' || line[length-1] == '\t'))
+            line[--length] = '\0';
+        size_t step;
+        char operation[64], extra;
+        if (sscanf(line, "[%zu] %63s %c", &step, operation, &extra) == 2 &&
+            strcmp(operation, "CMP") == 0) ++commands;
+        if (strcmp(line, "INFO: CMP: comparison returned 'true' (objects are identical)") == 0)
+            ++passed;
+        if (strcmp(line, "INFO: PROCESSING block run successfully") == 0) ++completed;
+        if (strstr(line, "objects are NOT equal") || strstr(line, "ERROR:")) failed = true;
     }
-
-    Cmd cmd = {0};
-
-    for (int i = 0; i < rest_argc; ++i) {
-        const char *test_name = *rest_argv;
-        rest_argv += 1;
-
-        if (!test_exists(test_name)) continue;
-
-        printf("Recording test '%s'\n", test_name);
-        Status status = run_test(&cmd, test_name);
-        (void) status;
-
-        cmd_append(&cmd, "mv", temp_sprintf("./tests/%s.out.tmp", test_name), temp_sprintf("./tests/%s.out", test_name));
-        if (!nob_cmd_run_sync_and_reset(&cmd)) {
-            printf("ERROR: failed to record test '%s'\n", test_name);
-            continue;
-        }
+    bool ok = !failed && commands == expected && passed == expected && completed == 1;
+    if (!ok) {
+        fprintf(stderr, "%s: expected %zu successful CMP checks and one completion; "
+                "found %zu commands, %zu successes, %zu completions, errors=%s\n",
+                name, expected, commands, passed, completed, failed ? "yes" : "no");
     }
+    return ok;
 }
 
-void cmd_diff(int rest_argc, char **rest_argv) {
-    if (rest_argc == 0) {
-        printf("ERROR: no test names are provided to diff\n");
-        exit(1);
-    }
-
-    Cmd cmd = {0};
-
-    for (int i = 0; i < rest_argc; ++i) {
-        const char *test_name = *rest_argv;
-        rest_argv += 1;
-
-        if (!test_exists(test_name)) continue;
-
-        run_test(&cmd, test_name);
-
-        const char *out_filename = temp_sprintf(OUT_FILENAME_TEMPLATE, test_name);
-        const char *tmp_filename = temp_sprintf(TMP_FILENAME_TEMPLATE, test_name);
-
-        if (!file_exists(out_filename)) {
-            printf("ERROR: missing recorded output for '%s'\n", test_name);
-            continue;
+static bool replay_configuration(const char *name, Reports *reports)
+{
+    Report report = {
+        .name = name,
+        .run_status = run_test(name),
+        .result_status = Fail,
+    };
+    String_Builder actual = {0}, expected = {0};
+    const char *tmp = temp_sprintf(TMP_FILENAME_TEMPLATE, name);
+    const char *out = temp_sprintf(OUT_FILENAME_TEMPLATE, name);
+    size_t comparisons = expected_comparisons(name);
+    if (read_entire_file(tmp, &actual)) {
+        if (comparisons) {
+            if (report.run_status == Success && validate_comparisons(name, &actual, comparisons))
+                report.result_status = Success;
+        } else if (read_entire_file(out, &expected) && actual.count == expected.count &&
+                   (actual.count == 0 || memcmp(actual.items, expected.items, actual.count) == 0)) {
+            report.result_status = Success;
         }
-
-        cmd_append(&cmd, "diff", "--color", out_filename, tmp_filename);
-        nob_cmd_run_sync_and_reset(&cmd);
     }
+    da_append(reports, report);
+    sb_free(actual);
+    sb_free(expected);
+    return report.run_status == expected_run_status(name) && report.result_status == Success;
 }
 
 int main(int argc, char *argv[])
 {
-    bool *replay = flag_bool("replay", false, "Replay all tests (if no argument is provided) or a particular test");
-    bool *record = flag_bool("record", false, "Record the result for particular test");
-    bool *diff = flag_bool("diff", false, "Run a test and show diff between recorded and obtained output");
+    bool *replay = flag_bool("replay", false, "Run all tests or selected test names");
+    bool *record = flag_bool("record", false, "Record selected exact-output configuration tests only");
+    bool *diff = flag_bool("diff", false, "Replay selected exact-output tests and show output differences");
+    bool *list = flag_bool("list", false, "List all registered tests");
     bool *help = flag_bool("help", false, "Print this help message");
-
     if (!flag_parse(argc, argv)) {
         usage();
-        exit(1);
+        return 1;
     }
-
     if (*help) {
         usage();
         return 0;
     }
-
-    int rest_argc = flag_rest_argc();
-    char **rest_argv = flag_rest_argv();
-
-    if (*replay) {
-        if (rest_argc == 0) {
-            cmd_replay_all();
-        } else {
-            cmd_replay_selected(rest_argc, rest_argv);
+    if (*list) {
+        for (size_t i = 0; i < TEST_COUNT; ++i) puts(EXPECTED_TESTS_STATUS[i].name);
+        for (size_t i = 0; i < regression_count(); ++i) puts(regression_name(i));
+        return 0;
+    }
+    if ((int)*replay + (int)*record + (int)*diff != 1) {
+        usage();
+        return 1;
+    }
+    int n = flag_rest_argc();
+    char **names = flag_rest_argv();
+    if (!*replay && n == 0) {
+        fprintf(stderr, "Select configuration tests to record or diff.\n");
+        return 1;
+    }
+    // Validate the entire selection before running or overwriting any baseline.
+    for (int i = 0; i < n; ++i) {
+        if (!*replay && expected_comparisons(names[i])) {
+            fprintf(stderr, "%s uses numerical validation; use -replay, not -record or -diff.\n", names[i]);
+            return 1;
+        }
+        if (!is_configuration(names[i]) && !(*replay && is_regression(names[i]))) {
+            fprintf(stderr, "Unknown or unsupported test for this operation: %s\n", names[i]);
+            return 1;
         }
     }
 
-    if (*record) {
-        cmd_record(rest_argc, rest_argv);
+    Reports reports = {0};
+    bool ok = true;
+    size_t count = n ? (size_t)n : TEST_COUNT + regression_count();
+    for (size_t i = 0; i < count; ++i) {
+        const char *name = n ? names[i] : i < TEST_COUNT ?
+            EXPECTED_TESTS_STATUS[i].name : regression_name(i - TEST_COUNT);
+        if (is_regression(name)) {
+            printf("RUN %s\n", name);
+            fflush(stdout);
+            bool passed = regression_run(name) == 0;
+            printf("%s %s\n", passed ? "PASS" : "FAIL", name);
+            ok = passed && ok;
+        } else if (*record) {
+            Status status = run_test(name);
+            if (status != expected_run_status(name)) {
+                fprintf(stderr, "Unexpected exit status; refusing to record %s\n", name);
+                ok = false;
+                continue;
+            }
+            if (rename(temp_sprintf(TMP_FILENAME_TEMPLATE, name),
+                       temp_sprintf(OUT_FILENAME_TEMPLATE, name)) != 0) {
+                perror("record");
+                ok = false;
+            }
+        } else {
+            printf("RUN %s\n", name);
+            fflush(stdout);
+            bool passed = replay_configuration(name, &reports);
+            ok = passed && ok;
+            printf("%s %s\n", passed ? "PASS" : "FAIL", name);
+            if (*diff) {
+                Cmd cmd = {0};
+                cmd_append(&cmd, "diff", "--color",
+                           temp_sprintf(OUT_FILENAME_TEMPLATE, name),
+                           temp_sprintf(TMP_FILENAME_TEMPLATE, name));
+                if (!nob_cmd_run_sync_and_reset(&cmd)) ok = false;
+                da_free(cmd);
+            }
+        }
     }
-
-    if (*diff) {
-        cmd_diff(rest_argc, rest_argv);
-    }
-
-    return 0;
+    if (reports.count) print_reports(&reports);
+    da_free(reports);
+    printf("%s\n", ok ? "All selected tests passed" : "One or more tests failed");
+    return ok ? 0 : 1;
 }
 
 /*
