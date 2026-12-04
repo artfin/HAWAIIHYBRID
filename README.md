@@ -188,3 +188,10 @@ Numerical suites print the temporary directory containing their configurations,
 logs, spectra, and (for model correlation checks) isotope/sector JSON controls.
 These artifacts are retained for inspection. Snapshot replay writes
 `tests/NAME.conf.out.tmp` for comparison with the recorded `.out` file.
+
+### CO–Ar connected scattering response
+
+The `NMZ_FLUX` calculation and `READ_NMZ`, `NMZ_MEMORY`, `NMZ_SPECTRUM`,
+`WRITE_NMZ` processing operations are described in [docs/nmz.md](docs/nmz.md).
+The example configs include a 300 K trajectory run, saved-file density sweeps,
+and a legacy PR/MU regression. These are execution examples, not converged linewidth predictions.

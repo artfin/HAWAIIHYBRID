@@ -19,6 +19,8 @@
 #include "hawaii.h"
 #include "hep_hawaii.h"
 #include "loess.hpp"
+#include "nmz.h"
+#include <limits.h>
 
 #define FLAG_IMPLEMENTATION
 #include "flag.h"
@@ -27,6 +29,10 @@
 
 #ifndef GIT_COMMIT
 #define GIT_COMMIT "unknown"
+#endif
+
+#ifndef NMZ_SOURCE_SHA
+#define NMZ_SOURCE_SHA "unknown"
 #endif
 
 #ifndef GIT_BRANCH
@@ -229,6 +235,12 @@ typedef enum {
     KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS,
     KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J,
     KEYWORD_WEIGHT_PER_J,
+    KEYWORD_NMZ_KMAX,
+    KEYWORD_NMZ_LAGS,
+    KEYWORD_NMZ_LAG_STEP,
+    KEYWORD_NMZ_ESCAPE_RADIUS,
+    KEYWORD_NMZ_TRIANGULAR,
+
 
     /* MONOMER BLOCK */
     KEYWORD_MONOMER_TYPE,
@@ -314,6 +326,11 @@ const char* KEYWORDS[KEYWORD_COUNT] = {
     [KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS] = "AVERAGE_TIME_BETWEEN_COLLISIONS",
     [KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J] = "AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J",
     [KEYWORD_WEIGHT_PER_J]                        = "WEIGHT_PER_J",
+    [KEYWORD_NMZ_KMAX] = "NMZ_KMAX",
+    [KEYWORD_NMZ_LAGS] = "NMZ_LAGS",
+    [KEYWORD_NMZ_LAG_STEP] = "NMZ_LAG_STEP",
+    [KEYWORD_NMZ_ESCAPE_RADIUS] = "NMZ_ESCAPE_RADIUS",
+    [KEYWORD_NMZ_TRIANGULAR] = "NMZ_TRIANGULAR",
     /* MONOMER BLOCK */
     [KEYWORD_MONOMER_TYPE]                    = "MONOMER_TYPE",
     [KEYWORD_DJ]                              = "DJ",
@@ -333,7 +350,7 @@ const char* KEYWORDS[KEYWORD_COUNT] = {
     /* PROCESSING BLOCK */
     [KEYWORD_SPECTRUM_FREQUENCY_MAX]          = "SPECTRUM_FREQUENCY_MAX",
 }; 
-static_assert(KEYWORD_COUNT == 64, "");
+static_assert(KEYWORD_COUNT == 69, "");
 
 Token_Type EXPECT_TOKEN_AFTER_KEYWORD[KEYWORD_COUNT] = {
     [KEYWORD_PROJECT_NAME]                    = TOKEN_DQSTRING,
@@ -384,6 +401,11 @@ Token_Type EXPECT_TOKEN_AFTER_KEYWORD[KEYWORD_COUNT] = {
     [KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS] = TOKEN_FLOAT,
     [KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J] = TOKEN_OCURLY,
     [KEYWORD_WEIGHT_PER_J]                        = TOKEN_OCURLY,
+    [KEYWORD_NMZ_KMAX] = TOKEN_INTEGER,
+    [KEYWORD_NMZ_LAGS] = TOKEN_INTEGER,
+    [KEYWORD_NMZ_LAG_STEP] = TOKEN_FLOAT,
+    [KEYWORD_NMZ_ESCAPE_RADIUS] = TOKEN_FLOAT,
+    [KEYWORD_NMZ_TRIANGULAR] = TOKEN_BOOLEAN,
     /* MONOMER BLOCK */
     [KEYWORD_MONOMER_TYPE]                    = TOKEN_STRING,
     [KEYWORD_DJ]                              = TOKEN_FLOAT,
@@ -498,6 +520,7 @@ typedef struct {
 } Funcalls;
 
 static const char *AVAILABLE_FUNCS[] = {
+    "READ_NMZ", "NMZ_MEMORY", "NMZ_SPECTRUM", "WRITE_NMZ",
     "READ_CF", // docs (+), tests (+) 
     "READ_SF", // docs (+), tests (+)
     "READ_SPECTRUM", // docs (+)
@@ -543,6 +566,7 @@ typedef union {
     SFnc sf;
     Spectrum sp;
     double double_number;
+    void *nmz;
 } Stack_Item; 
  
 typedef enum {
@@ -550,6 +574,7 @@ typedef enum {
     STACK_ITEM_SF,
     STACK_ITEM_SPECTRUM,
     STACK_ITEM_FLOAT,
+    STACK_ITEM_NMZ, STACK_ITEM_NMZ_MEMORY, STACK_ITEM_NMZ_SPECTRUM,
 } Stack_Item_Type;
 
 static const char *STACK_ITEM_TYPES[] = {
@@ -557,6 +582,9 @@ static const char *STACK_ITEM_TYPES[] = {
     [STACK_ITEM_SF]       = "SF",
     [STACK_ITEM_SPECTRUM] = "SPECTRUM",
     [STACK_ITEM_FLOAT]    = "FLOAT",
+    [STACK_ITEM_NMZ] = "NMZ_CORRELATION",
+    [STACK_ITEM_NMZ_MEMORY] = "NMZ_MEMORY",
+    [STACK_ITEM_NMZ_SPECTRUM] = "NMZ_SPECTRUM",
 };
 
 typedef struct {
@@ -1404,6 +1432,8 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params)
                     params->calculation_type = CALCULATION_PROCESSING;
                 } else if (strcasecmp(l->string_storage.items, "PR_MU_TRANSITION_FREQUENCY_SAMPLING") == 0) {
                     params->calculation_type = CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING;
+                } else if (strcasecmp(l->string_storage.items, "NMZ_FLUX") == 0) {
+                    params->calculation_type = CALCULATION_NMZ_FLUX;
                 } else if (strcasecmp(l->string_storage.items, "PARTITION_FUNCTION") == 0) {
                     params->calculation_type = CALCULATION_PARTITION_FUNCTION;
                 } else if (strcasecmp(l->string_storage.items, "MANUAL") == 0) {
@@ -1443,6 +1473,11 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params)
 
                 break;
             }
+            case KEYWORD_NMZ_KMAX: params->nmz_kmax = l->int_number; break;
+            case KEYWORD_NMZ_LAGS: params->nmz_lags = l->int_number; break;
+            case KEYWORD_NMZ_LAG_STEP: params->nmz_lag_step = l->double_number; break;
+            case KEYWORD_NMZ_ESCAPE_RADIUS: params->nmz_escape_radius = l->double_number; break;
+            case KEYWORD_NMZ_TRIANGULAR: params->nmz_triangular = l->boolean_value; break;
             case KEYWORD_PAIR_REDUCED_MASS:       input_block->reduced_mass = l->double_number; break;
             case KEYWORD_SO_POTENTIAL:            input_block->so_potential = strdup(l->string_storage.items); break;
             case KEYWORD_SO_DIPOLE: {
@@ -1894,6 +1929,19 @@ void parse_params(Lexer *l, CalcParams *calc_params, InputBlock *input_block, Mo
         }
     }
 
+    if (calc_params->calculation_type == CALCULATION_NMZ_FLUX) {
+        CalcParams *p=calc_params;
+        size_t n=2*p->nmz_kmax+1;
+        if(!p->nmz_kmax||p->nmz_kmax>128||p->nmz_lags<3||!p->niterations||p->niterations>10000||p->total_trajectories<p->niterations||
+           !isfinite(p->nmz_lag_step)||p->nmz_lag_step<=0||!isfinite(p->sampling_time)||p->sampling_time<=0||
+           !isfinite(p->R0)||p->R0<=0||!isfinite(p->nmz_escape_radius)||p->nmz_escape_radius<p->R0||
+           !p->cf_filename||p->MaxTrajectoryLength<2||!isfinite(p->cvode_tolerance)||p->cvode_tolerance<=0||
+           p->nmz_lags>(size_t)INT_MAX/n/n/p->niterations||p->ps!=PAIR_STATE_FREE_AND_METASTABLE||
+           p->average_time_between_collisions!=0||p->average_time_between_collisions_per_j||p->weight_per_j||p->translational_envelope) {
+            hawaii_fatal("NMZ_FLUX requires scattering states, positive lag/trajectory settings, NMZ_KMAX, NMZ_LAGS, NMZ_LAG_STEP, NMZ_ESCAPE_RADIUS >= R0, CF_FILENAME; no Poisson lifetime, empirical weights or envelope");
+        }
+    }
+
     if (calc_params->calculation_type == CALCULATION_PARTITION_FUNCTION) {
         if (calc_params->ps != PAIR_STATE_BOUND) {
             PRINT0("ERROR: PARTITION_FUNCTION only supports PAIR_STATE = BOUND\n");
@@ -1933,6 +1981,8 @@ void stack_push_with_type(Processing_Stack *stack, void *item, Stack_Item_Type t
     case STACK_ITEM_SPECTRUM: {
         memcpy(&tagged_item.item.sp, item, sizeof(Spectrum)); 
     } break;
+    case STACK_ITEM_NMZ: case STACK_ITEM_NMZ_MEMORY: case STACK_ITEM_NMZ_SPECTRUM:
+        tagged_item.item.nmz=item; break;
     case STACK_ITEM_FLOAT: {
         memcpy(&tagged_item.item.double_number, item, sizeof(double));
     } break;
@@ -2503,6 +2553,13 @@ defer:
     return result;
 }
 
+static void free_nmz_item(Tagged_Stack_Item *item) {
+    if(item->typ==STACK_ITEM_NMZ)nmz_free(item->item.nmz);
+    else if(item->typ==STACK_ITEM_NMZ_MEMORY)nmz_memory_free(item->item.nmz);
+    else if(item->typ==STACK_ITEM_NMZ_SPECTRUM)nmz_spectrum_free(item->item.nmz);
+    item->item.nmz=NULL;
+}
+
 bool execute_drop2(Funcall *func, Processing_Stack *stack)
 /**
  * @brief DROP2 removes the top two elements from the processing stack.
@@ -2519,6 +2576,8 @@ bool execute_drop2(Funcall *func, Processing_Stack *stack)
     
     Tagged_Stack_Item top = stack_pop_with_type(stack, func->loc);
     Tagged_Stack_Item below_top = stack_pop_with_type(stack, func->loc);
+    if(top.typ>=STACK_ITEM_NMZ)free_nmz_item(&top);
+    if(below_top.typ>=STACK_ITEM_NMZ)free_nmz_item(&below_top);
 
     INFO("Dropping %s originated at %s:%d:%d from the processing stack\n",
          STACK_ITEM_TYPES[top.typ], 
@@ -2537,6 +2596,7 @@ bool execute_drop(Funcall *func, Processing_Stack *stack)
  */
 {
     Tagged_Stack_Item tagged_item = stack_pop_with_type(stack, func->loc);
+    if(tagged_item.typ>=STACK_ITEM_NMZ)free_nmz_item(&tagged_item);
     INFO("Dropping %s originated at %s:%d:%d from the processing stack\n",
          STACK_ITEM_TYPES[tagged_item.typ], 
          tagged_item.loc.input_path, tagged_item.loc.line_number, tagged_item.loc.line_offset);
@@ -2694,6 +2754,8 @@ bool execute_dup2(Funcall *func, Processing_Stack *stack)
     for (size_t i = 0; i < 2; ++i) {
         Tagged_Stack_Item *ts_item = items[i];
         switch (ts_item->typ) {
+        case STACK_ITEM_NMZ: case STACK_ITEM_NMZ_MEMORY: case STACK_ITEM_NMZ_SPECTRUM:
+            ERROR("DUP/DUP2 does not support NMZ objects\n");return false;
         case STACK_ITEM_CF: {
             CFnc cf_copy = copy_cfnc(ts_item->item.cf);
             stack_push(stack, (Tagged_Stack_Item) {
@@ -2746,6 +2808,8 @@ bool execute_dup(Funcall *func, Processing_Stack *stack)
     Tagged_Stack_Item *tagged_item = stack_peek_top_with_type(stack);
 
     switch (tagged_item->typ) {
+        case STACK_ITEM_NMZ: case STACK_ITEM_NMZ_MEMORY: case STACK_ITEM_NMZ_SPECTRUM:
+            ERROR("DUP/DUP2 does not support NMZ objects\n");return false;
     case STACK_ITEM_CF: {
         INFO("Dupicating %s on processing stack\n", STACK_ITEM_TYPES[tagged_item->typ]);
         CFnc cf_copy = copy_cfnc(tagged_item->item.cf);
@@ -3121,6 +3185,8 @@ void execute_int3(Funcall *func, Processing_Stack *stack)
         Loc *loc = &stack_item->loc;
 
         switch (stack_item->typ) {
+        case STACK_ITEM_NMZ: case STACK_ITEM_NMZ_MEMORY: case STACK_ITEM_NMZ_SPECTRUM:
+            PRINT0("NMZ object\n");break;
         case STACK_ITEM_FLOAT: {
             PRINT0("%zu: %s(%.5e) created at %s:%d:%d\n", 
                     i, STACK_ITEM_TYPES[stack_item->typ], stack_item->item.double_number, 
@@ -3892,6 +3958,53 @@ bool execute_smooth(Funcall *func, Processing_Stack *stack)
     return true;
 }
 
+/* NMZ operations never invoke CF normalization or desymmetrization. Errors
+ * return to the driver so trajectory-mode ranks receive the broadcast status. */
+static double nmz_argument(Funcall *f,size_t i) {
+    if(i>=f->args.count||f->args.items[i].name)return NAN;
+    Funcall_Argument *a=&f->args.items[i];
+    return a->typ==FUNCALL_ARGUMENT_FLOAT?a->double_number:a->typ==FUNCALL_ARGUMENT_INTEGER?(double)a->int_number:NAN;
+}
+static const char *nmz_string(Funcall *f,size_t i) {
+    return i<f->args.count&&!f->args.items[i].name&&f->args.items[i].typ==FUNCALL_ARGUMENT_STRING?f->args.items[i].string_storage:NULL;
+}
+static bool execute_nmz(Funcall *f,Processing_Stack *stack,Output_Config *oc) {
+    Tagged_Stack_Item *top=stack_peek_top_with_type(stack);void *result=NULL;Stack_Item_Type typ=STACK_ITEM_NMZ;
+    if(!strcasecmp(f->name,"READ_NMZ")) {
+        const char *path=nmz_string(f,0);if(f->args.count!=1||!path)goto fail;
+        FILE *in=fopen(path,"r");if(!in)goto fail;result=nmz_read(in);fclose(in);
+    } else if(!strcasecmp(f->name,"NMZ_MEMORY")) {
+        double begin=nmz_argument(f,0);if(f->args.count!=1||!top||top->typ!=STACK_ITEM_NMZ||!isfinite(begin)||begin<1||begin>=(double)((NmzCorrelation*)top->item.nmz)->lags||floor(begin)!=begin)goto fail;
+        result=nmz_memory(top->item.nmz,(size_t)begin);typ=STACK_ITEM_NMZ_MEMORY;
+    } else if(!strcasecmp(f->name,"NMZ_SPECTRUM")) {
+        if(f->args.count!=8||!top||top->typ!=STACK_ITEM_NMZ_MEMORY)goto fail;
+        double k=nmz_argument(f,0),pressure=nmz_argument(f,1),lo=nmz_argument(f,2),hi=nmz_argument(f,3),points=nmz_argument(f,4),eps=nmz_argument(f,5);
+        const char *mode=nmz_string(f,6),*shape=nmz_string(f,7);
+        if(!isfinite(k)||k<1||k>128||floor(k)!=k||!isfinite(points)||points<3||points>1000000||floor(points)!=points||!mode||!shape||
+           (strcasecmp(mode,"finite")&&strcasecmp(mode,"impact"))||(strcasecmp(shape,"scalar")&&strcasecmp(shape,"matrix")))goto fail;
+        result=nmz_spectrum(top->item.nmz,(size_t)k,pressure,lo,hi,(size_t)points,eps,!strcasecmp(mode,"impact"),!strcasecmp(shape,"matrix"));typ=STACK_ITEM_NMZ_SPECTRUM;
+        if(result) {
+            NmzSpectrum *s=result;
+            INFO("NMZ R(%zu): incoming=%llu outgoing=%llu area_in_grid=%.6g minimum=%.6g binary_occupancy=%.6g\n",s->channel-1,(unsigned long long)s->incoming,(unsigned long long)s->outgoing,s->area,s->minimum,s->binary_occupancy);
+            if(!s->incoming&&!s->outgoing) INFO("NMZ channel is unobserved: widths and uncertainties are undefined\n");
+            if(s->minimum<0) INFO("NMZ negative profile values retained: check sampling, tail fit, closure and regulator convergence\n");
+            if(!isfinite(s->left)||!isfinite(s->right)||(s->right-s->left)<8*(hi-lo)/(points-1)) INFO("NMZ half-height width is missing or insufficiently resolved on this grid\n");
+        }
+    } else {
+        const char *path=nmz_string(f,0);if(f->args.count!=1||!path||!top||top->typ<STACK_ITEM_NMZ)goto fail;
+        char *full=oc->project_name?prefix_with_dir(oc->project_name,path):strdup(path);FILE *out=fopen(full,"w");free(full);if(!out)goto fail;
+        int ok=top->typ==STACK_ITEM_NMZ?nmz_write(out,top->item.nmz):top->typ==STACK_ITEM_NMZ_MEMORY?nmz_memory_write(out,top->item.nmz):nmz_spectrum_write(out,top->item.nmz);
+        if(fclose(out))ok=0;
+        if(!ok)goto fail;
+        return true;
+    }
+    if(!result)goto fail;
+    stack_push_with_type(stack,result,typ,&f->loc);return true;
+fail:
+    ERROR("%s:%d: %s: invalid NMZ arguments/type/data, unresolved encounters, singular response, or I/O failure\n",f->loc.input_path,f->loc.line_number,f->name);
+    return false;
+}
+
 int run_processing(Processing_Params *processing_params, Output_Config *oc)
 {
     Processing_Stack stack = {0};
@@ -3905,6 +4018,15 @@ int run_processing(Processing_Params *processing_params, Output_Config *oc)
         PRINT0("\n");
         PRINT0("[%zu] %s\n", pc+1, funcname);
         _print0_margin = 2;
+
+        bool nmz_command=!strcasecmp(funcname,"READ_NMZ")||!strcasecmp(funcname,"NMZ_MEMORY")||!strcasecmp(funcname,"NMZ_SPECTRUM")||!strcasecmp(funcname,"WRITE_NMZ");
+        bool nmz_on_stack=false;
+        for(size_t i=0;i<stack.count;++i)if(stack.items[i].typ>=STACK_ITEM_NMZ)nmz_on_stack=true;
+        if(nmz_on_stack&&!nmz_command&&strcasecmp(funcname,"DROP")&&strcasecmp(funcname,"DROP2")&&strcasecmp(funcname,"SWAP")&&strcasecmp(funcname,"ROT")) {
+            ERROR("%s does not support NMZ stack types; use NMZ operations or drop them first\n",funcname);return_defer(1);
+        }
+        if(nmz_on_stack&&((!strcasecmp(funcname,"DROP")&&stack.count<1)||((!strcasecmp(funcname,"DROP2")||!strcasecmp(funcname,"SWAP"))&&stack.count<2)||(!strcasecmp(funcname,"ROT")&&stack.count<3)))return_defer(1);
+        if(nmz_command) {if(!execute_nmz(func,&stack,oc))return_defer(1);continue;}
 
         if (strcasecmp(funcname, "READ_CF") == 0) {
             if (!execute_read_cf(func, &stack)) return_defer(1);
@@ -4026,6 +4148,8 @@ int run_processing(Processing_Params *processing_params, Output_Config *oc)
             Loc *loc = &titem->loc;
 
             switch (stack.items[i].typ) {
+            case STACK_ITEM_NMZ: case STACK_ITEM_NMZ_MEMORY: case STACK_ITEM_NMZ_SPECTRUM:
+                free_nmz_item(&stack.items[i]);break;
             case STACK_ITEM_CF: {
                 PRINT0("    %zu: %s created at %s:%d:%d\n", 
                        i, STACK_ITEM_TYPES[titem->typ], loc->input_path, loc->line_number, loc->line_offset);
@@ -4048,12 +4172,16 @@ int run_processing(Processing_Params *processing_params, Output_Config *oc)
             }
         }
 
+        free(stack.items);
         return 1; 
     }
 
+    free(stack.items);
     return stack.return_code; 
 
 defer:
+    for(size_t i=0;i<stack.count;++i)if(stack.items[i].typ>=STACK_ITEM_NMZ)free_nmz_item(&stack.items[i]);
+    free(stack.items);
     _print0_margin = 0;
     return result;
 }
@@ -4162,7 +4290,8 @@ static void load_dipoles(DipoleModules *modules, const InputBlock *input,
     DipoleModule *second = input->so_dipole_2 != NULL
         ? load_dipole(modules, input->so_dipole_2) : first;
     if ((calculation_type == CALCULATION_PR_MU ||
-         calculation_type == CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING) && first != second) {
+         calculation_type == CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING ||
+         calculation_type == CALCULATION_NMZ_FLUX) && first != second) {
         hawaii_fatal("%s requires one dipole library (SO_DIPOLE)", CALCULATION_TYPES[calculation_type]);
     }
     dipole_1 = first->evaluate;
@@ -4413,6 +4542,12 @@ void collect_and_display_node_info()
     PRINT0("\n\n");
 
     free(unique_nodes.items);
+}
+
+static uint64_t nmz_file_hash(const char *path) {
+    FILE *f=path?fopen(path,"rb"):NULL;uint64_t h=UINT64_C(14695981039346656037);
+    if(!f)return 0;
+    int ch;while((ch=fgetc(f))!=EOF){h^=(unsigned char)ch;h*=UINT64_C(1099511628211);}fclose(f);return h;
 }
 
 int main(int argc, char* argv[]) 
@@ -4673,13 +4808,25 @@ int main(int argc, char* argv[])
             UNUSED(sf);
             break;
         }
+        case CALCULATION_NMZ_FLUX:
         case CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING: {
             initialize_dipoles(&dipoles, &input_block, calc_params.calculation_type);
 
             setup_pes(&input_block);
 
             MoleculeSystem ms = init_ms_from_monomers(input_block.reduced_mass, &monomer1, &monomer2, 0);
+            char provenance[1024];
+            snprintf(provenance,sizeof(provenance),"commit=%s source_sha256=%s config_fnv1a64=%016llx pes_fnv1a64=%016llx dipole_fnv1a64=%016llx",GIT_COMMIT,NMZ_SOURCE_SHA,(unsigned long long)nmz_file_hash(rest_argv[0]),(unsigned long long)nmz_file_hash(input_block.so_potential),(unsigned long long)nmz_file_hash(input_block.so_dipole_1));
+            calc_params.nmz_provenance=provenance;
             SFnc sf = calculate_spectral_function_using_prmu_transition_frequency_sampling_and_save(&ms, &calc_params, input_block.Temperature);
+            if(calc_params.calculation_type==CALCULATION_NMZ_FLUX) {
+                int status=sf.ntraj<0;
+                if(!status&&_wrank==0)status=run_processing(&processing_params,&oc);
+                MPI_Bcast(&status,1,MPI_INT,0,MPI_COMM_WORLD);
+                free_ms(&ms);
+                if(status)return_defer(1);
+            }
+
 
             UNUSED(sf);
             break;

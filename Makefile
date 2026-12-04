@@ -411,7 +411,7 @@ build/ai_ids_ch4_co2.so: ./build/ai_ids_ch4_co2.o ./build/ai_ids_ch4_co2_lib.o .
 ###########################################################
 
 OBJ     := build/hawaii.o build/mtwist.o build/angles_handler.o build/array.o build/trajectory.o
-MPI_OBJ := build/mpi_hawaii.o build/mtwist.o build/angles_handler.o build/array.o build/trajectory.o build/hep_hawaii.o
+MPI_OBJ := build/mpi_hawaii.o build/nmz_flux.o build/nmz_response.o build/mtwist.o build/angles_handler.o build/array.o build/trajectory.o build/hep_hawaii.o
 CO2_AR  := build/ai_pes_co2_ar.o build/ai_ids_co2_ar.o build/ai_pes_co2ar_lib.o build/ai_ids_co2ar_lib.o
 N2_AR_ISO  := build/n2_ar_pot_iso.o build/n2_ar_pot_iso_der.o build/cnpy.o -lz  build/ai_ids_n2_ar_pip_nn.o \
 		   build/c_basis_2_2_1_3_purify.o build/c_basis_2_1_1_1_3_purify.o build/c_basis_1_1_2_1_3_purify.o
@@ -517,10 +517,11 @@ examples/test_fft.exe: examples/test_fft.c build/hawaii.o build/mtwist.o build/a
 	$(CC) $(FLAGS) $(INC) -I./ $^ -o $@ -lm $(LIB_GSL) $(LIB_SUNDIALS) -lstdc++
 
 GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+NMZ_SOURCE_SHA := $(shell cat src/nmz.h src/nmz_flux.c src/nmz_response.c src/hawaii.c src/driver.c | sha256sum | cut -d' ' -f1)
 GIT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
 
-driver.exe: src/driver.c build/mpi_hawaii.o build/mtwist.o build/trajectory.o build/array.o build/angles_handler.o build/hep_hawaii.o build/loess.o
-	$(MPICC) -Wall -Wextra -ggdb $(CPPFLAGS) $(INC) -MMD -MP -MF build/driver.d -MT $@ -DGIT_COMMIT='"$(GIT_COMMIT)"' -DGIT_BRANCH='"$(GIT_BRANCH)"' $< $(filter %.o,$^) -o $@ $(LDFLAGS) -lm $(LIB_GSL) $(LIB_SUNDIALS) -lstdc++ -ldl -lpthread # -lasan
+driver.exe: src/driver.c build/mpi_hawaii.o build/nmz_flux.o build/nmz_response.o build/mtwist.o build/trajectory.o build/array.o build/angles_handler.o build/hep_hawaii.o build/loess.o
+	$(MPICC) -Wall -Wextra -ggdb $(CPPFLAGS) $(INC) -MMD -MP -MF build/driver.d -MT $@ -DGIT_COMMIT='"$(GIT_COMMIT)"' -DGIT_BRANCH='"$(GIT_BRANCH)"' -DNMZ_SOURCE_SHA='"$(NMZ_SOURCE_SHA)"' $< $(filter %.o,$^) -o $@ $(LDFLAGS) -lm $(LIB_GSL) $(LIB_SUNDIALS) -lstdc++ -ldl -lpthread # -lasan
 
 d4b.exe: d4b.c $(OBJ)
 	$(CC) $(FLAGS) $(INC) $^ -o $@ $(LIBS) #-lasan 
@@ -530,9 +531,15 @@ build:
 	mkdir -p $@
 
 # Build configuration changes invalidate the shared engine objects as well.
-build/hawaii.o build/mpi_hawaii.o build/mtwist.o build/trajectory.o build/array.o \
+build/hawaii.o build/mpi_hawaii.o build/nmz_flux.o build/nmz_response.o build/mtwist.o build/trajectory.o build/array.o \
 build/angles_handler.o build/hep_hawaii.o build/loess.o driver.exe: Makefile $(wildcard Makefile.config)
 
 include PES-IDS/h2ar-isotropic/Makefile
 include tests/support/Makefile
 include $(wildcard build/*.d)
+
+build/nmz_flux.o: src/nmz_flux.c src/nmz.h | build
+	$(CC) $(FLAGS) -std=c11 -c -MMD $< -o $@
+
+build/nmz_response.o: src/nmz_response.c src/nmz.h | build
+	$(CC) $(FLAGS) -std=c11 -c -MMD $< -o $@

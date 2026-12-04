@@ -57,8 +57,9 @@ const char* CALCULATION_TYPES[CALCULATION_TYPES_COUNT] = {
     "CALCULATE_PHASE_SPACE_M2",
     "PR_MU_TRANSITION_FREQUENCY_SAMPLING",
     "PARTITION_FUNCTION",
+    "NMZ_FLUX",
 };
-static_assert(CALCULATION_TYPES_COUNT == 9, "");
+static_assert(CALCULATION_TYPES_COUNT == 10, "");
 
 static_assert(MONOMER_COUNT == 6, "");
 MonomerType MONOMER_TYPES[MONOMER_COUNT] = {
@@ -2659,6 +2660,8 @@ int correlation_eval(Arena *a, MoleculeSystem *ms, Trajectory *traj, CalcParams 
 
 #ifdef USE_MPI
 #include "hep_hawaii.h"
+#include "nmz.h"
+#include <limits.h>
 
 CFncArray calculate_correlation_array_and_save(MoleculeSystem *ms, CalcParams *params, double base_temperature)
 /** 
@@ -4752,6 +4755,9 @@ static int tfs_estimate_Jmax(double Temperature, double B_inv_cm, double kB_inv_
 
 SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_save(MoleculeSystem *ms, CalcParams *params, double Temperature)
 {
+    const bool nmz = params->calculation_type == CALCULATION_NMZ_FLUX;
+    NmzCorrelation *connected = NULL;
+    NmzHistory history = {0};
     assert(dipole_1 != NULL);
     assert(dipole_2 != NULL);
     assert(dipole_1 == dipole_2);
@@ -4774,8 +4780,8 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
     assert(params->total_trajectories > 0);
     assert(params->niterations >= 1);
     assert(params->R0 > 0);
-    assert(params->ApproximateFrequencyMax > 0);
-    assert(params->sf_filename != NULL);
+    assert(nmz || params->ApproximateFrequencyMax > 0);
+    assert(nmz ? params->cf_filename != NULL : params->sf_filename != NULL);
 
     Arena a = {0};
 
@@ -4784,7 +4790,7 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
     ms->m1.apply_requantization = true;
 
     FILE *fp = NULL;
-    if (_wrank == 0) {
+    if (!nmz && _wrank == 0) {
         fp = fopen(params->sf_filename, "w");
         if (fp == NULL) {
             PRINT0("ERROR: Could not open '%s' for writing! Exiting...\n", params->sf_filename);
@@ -4795,13 +4801,13 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
     double frequency_step = 1.0 / (params->sampling_time * ATU) / LightSpeed_cm / params->MaxTrajectoryLength;
     double theoretical_frequency_max = 1.0 / (LightSpeed * 100.0 * params->sampling_time * ATU) / 2.0;
 
-    if (params->ApproximateFrequencyMax > theoretical_frequency_max) {
+    if (!nmz && params->ApproximateFrequencyMax > theoretical_frequency_max) {
         PRINT0("ERROR: Requested maximum frequency (%.3e) should be less than 1/2 of the maximum signal frequency, which is (%.3e)\n",
                 params->ApproximateFrequencyMax, theoretical_frequency_max);
         exit(1);
     }
 
-    size_t frequency_array_length = (int)(params->ApproximateFrequencyMax / frequency_step) + 1;
+    size_t frequency_array_length = nmz ? 1 : (int)(params->ApproximateFrequencyMax / frequency_step) + 1;
     double max_frequency = frequency_step * (frequency_array_length - 1);
 
     // Compute rotational constant B from moment of inertia
@@ -4810,7 +4816,9 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
 
     // Determine Jmax: from per-J array if provided, otherwise estimate
     int Jmax;
-    if (params->average_time_between_collisions_per_j != NULL) {
+    if (nmz) {
+        Jmax = (int)params->nmz_kmax;
+    } else if (params->average_time_between_collisions_per_j != NULL) {
         Jmax = (int) params->num_average_time_between_collisions_per_j;
         PRINT0("Jmax = %d (determined from AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J array length)\n", Jmax);
     } else {
@@ -4818,6 +4826,7 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
     }
     tfs_generate_J_table(Jmax, Temperature, B_inv_cm, kB_inv_cm);
 
+    if (!nmz) {
     PRINT0("\n\n");
     PRINT0("------------------------------------------------------------------------\n");
     PRINT0("Calculating spectral function using pr/mu representation\n");
@@ -4846,6 +4855,7 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
         PRINT0("}\n");
     }
 
+    }
     // These are the 'default' inertia tensor values, corresponding to centrifugal distortion correction equal to zero
     // for J = 0. When inertia tensor values are corrected to account for centrifugal distortion, the rotational constant B
     // is calculated using these saved inertia tensor values.
@@ -4859,6 +4869,7 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
                "The following value D for the 1st monomer is provided: %.5e cm-1\n", ms->m1.DJ);
     }
 
+    if (!nmz) {
     setup_nswitch_histogram_for_monomer(&ms->m1);
     setup_nswitch_histogram_for_monomer(&ms->m2);
 
@@ -4867,6 +4878,7 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
     setup_jini_histogram_for_monomer(&ms->m2);
     setup_jfin_histogram_for_monomer(&ms->m2);
 
+    }
     gsl_rng *gsl_rng_state = NULL;
     gsl_histogram *R_histogram = NULL;
 
@@ -4893,10 +4905,11 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
 
         R_histogram = gsl_histogram_alloc(R_HISTOGRAM_BINS);
         gsl_histogram_set_ranges_uniform(R_histogram, params->R0, R_HISTOGRAM_MAX);
-    } else {
+    } else if (!nmz) {
         PRINT0("The trajectory will be cut off at initial distance R0 = %.3e\n", params->R0);
     }
 
+    if (!nmz) {
     _print0_margin = 0;
     PRINT0("------------------------------------------------------------------------\n");
     PRINT0("\n");
@@ -4907,6 +4920,7 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
 
     PRINT0("NOTE: Connes apodization will be applied to the time dependence of dipole before applying Fourier transform\n");
 
+    }
     double SF_COEFF = Hartree * pow(ALU, 6) * ATU * params->R0 * params->R0 * params->sampling_time * params->sampling_time * params->pair_symmetry_factor;
 
     size_t local_ntrajectories = params->total_trajectories / params->niterations / _wsize;
@@ -4944,9 +4958,29 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
 
     String_Builder sb_datetime = {};
 
+    if (nmz) {
+        connected = nmz_create(params->nmz_kmax,params->nmz_lags,params->niterations,params->nmz_lag_step);
+        if (!connected) hawaii_fatal("cannot allocate NMZ correlation");
+        connected->temperature=Temperature;connected->radius=params->R0;connected->escape_radius=params->nmz_escape_radius;
+        snprintf(connected->provenance,sizeof(connected->provenance),"%s seed_rank0=%lu ranks=%d inertia=%.17g D_cm=%.17g torque=%.17g cache=%zu sample_dt=%.17g tolerance=%.17g bins=%s population=actual_TFS weights=1",params->nmz_provenance?params->nmz_provenance:"",(unsigned long)ms->seed,_wsize,IIini_m1[0],ms->m1.DJ,ms->m1.torque_limit,ms->m1.torque_cache_len,params->sampling_time,params->cvode_tolerance,params->nmz_triangular?"triangular":"nearest");
+        double total=0;
+        for(int k=1;k<=Jmax;++k) total+=(2*k+1)*exp(-B_inv_cm*k*(k-1)/(kB_inv_cm*Temperature));
+        for(int k=1;k<=Jmax;++k) {
+            double prob=(2*k+1)*exp(-B_inv_cm*k*(k-1)/(kB_inv_cm*Temperature))/total;
+            double w=k/IIini_m1[0]*(1-2*ms->m1.DJ*(k+1)*(k+1)/B_inv_cm);
+            if(w<=0)hawaii_fatal("nonpositive NMZ engine carrier");
+            connected->omega[k]=w;connected->omega[Jmax+k]=-w;
+            connected->population[k]=connected->population[Jmax+k]=prob;
+            connected->s0[k]=connected->s0[Jmax+k]=prob*mu_CO*mu_CO/2;
+        }
+        PRINT0("NMZ scattering flux: %zu attempts, %zu blocks, %zu lags, kappa 1..%d; no lifetime/window\n",params->total_trajectories,params->niterations,params->nmz_lags,Jmax);
+    }
+
     Trajectory traj = init_trajectory(ms, params->cvode_tolerance);
     traj.check_energy_conservation = false;
 
+    double prelim_M0=0, prelim_M2=0;
+    if (!nmz) {
     if (params->partial_partition_function_ratio == 0) {
         PRINT0("\n\n");
         INFO("No value of the ratio of partial partition function (ppf) to full partition function is provided\n");
@@ -4973,16 +5007,17 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
     PRINT0("Running preliminary calculation of M0 to test the sampler and dipole function...\n");
     PRINT0("The estimate will be based on %zu points\n\n", params->initialM0_npoints);
 
-    double prelim_M0, prelim_M0std;
+    double prelim_M0std;
     mpi_calculate_M0(ms, params, Temperature, &prelim_M0, &prelim_M0std);
     PRINT0("M0 = %.10e +/- %.10e [%.10e ... %.10e]\n", prelim_M0, prelim_M0std, prelim_M0 - prelim_M0std, prelim_M0 + prelim_M0std);
     PRINT0("Error: %.3f%%\n\n", prelim_M0std/prelim_M0 * 100.0);
 
-    double prelim_M2, prelim_M2std;
+    double prelim_M2std;
     mpi_calculate_M2(ms, params, Temperature, &prelim_M2, &prelim_M2std);
     PRINT0("M2 = %.10e +/- %.10e [%.10e ... %.10e]\n", prelim_M2, prelim_M2std, prelim_M2 - prelim_M2std, prelim_M2 + prelim_M2std);
     PRINT0("Error: %.3f%%\n\n", prelim_M2std/prelim_M2 * 100.0);
 
+    }
     Arena_Mark iter_mark = arena_snapshot(&a);
 
     for (size_t iter = 0; iter < params->niterations; ++iter) {
@@ -4991,9 +5026,19 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
         int cvode_status = 0;
         double t, tout;
 
-if (_wrank > 0) {
+if (nmz || _wrank > 0) {
+        if(nmz) {
+            size_t block_count=params->total_trajectories/params->niterations+(iter<params->total_trajectories%params->niterations);
+            local_ntrajectories=block_count/_wsize+((size_t)_wrank<block_count%_wsize);
+        }
         for (size_t traj_counter = 0; traj_counter < local_ntrajectories; )
         {
+            const char *nmz_failure = NULL;
+            if(nmz) {
+                connected->counts[iter*6]++;
+                history.count=0;
+                ms->m1.apply_requantization=true;
+            }
             // Sample intermolecular coordinates (same as PR_MU)
             q_generator(ms, params);
             ms->intermolecular_qp[IR] = params->R0;
@@ -5034,7 +5079,7 @@ if (_wrank > 0) {
             ms->m1.req_switch_counter = 0;
             ms->m2.req_switch_counter = 0;
 
-            ms->m1.torque_cache = (double*) arena_alloc(&a, ms->m1.torque_cache_len*sizeof(double));
+            if(!nmz) ms->m1.torque_cache = (double*) arena_alloc(&a, ms->m1.torque_cache_len*sizeof(double));
             memset(ms->m1.torque_cache, 0, ms->m1.torque_cache_len * sizeof(double));
 
             double poisson_tmax = -1.0;
@@ -5076,6 +5121,13 @@ if (_wrank > 0) {
                 jini_len_saved = sqrt(jini[0]*jini[0] + jini[1]*jini[1] + jini[2]*jini[2]);
             }
 
+            if(nmz) {
+                double d[3],L[3];extract_q_and_write_into_ms(ms);(*dipole_1)(ms->intermediate_q,d);j_monomer(&ms->m1,L);
+                if(fabs(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]-mu_CO*mu_CO)>1e-8*mu_CO*mu_CO ||
+                   !nmz_history_add(&history,0,d,L,ms->m1.II[0],ms->m1.apply_requantization)) {
+                    nmz_failure="invalid_initial_observable";connected->counts[iter*6+2]++;goto nmz_next;
+                }
+            }
             bool is_requantization_enabled_this_step = false;
 
             size_t step_counter = 0;
@@ -5136,6 +5188,8 @@ if (_wrank > 0) {
                 extract_q_and_write_into_ms(ms);
                 (*dipole_1)(ms->intermediate_q, dipt);
 
+                if (nmz && (!isfinite(dipt[0]) || !isfinite(dipt[1]) || !isfinite(dipt[2]) ||
+                    fabs(dipt[0]*dipt[0]+dipt[1]*dipt[1]+dipt[2]*dipt[2]-mu_CO*mu_CO)>1e-8*mu_CO*mu_CO)) {cvode_status=-1;break;}
                 if (isnan(dipt[0]) || isnan(dipt[1]) || isnan(dipt[2])) {
                     printf("ERROR: one of the components of the dipole is corrupted!\n");
                     printf("The initial phase-point for broken trajectory is:\n");
@@ -5153,7 +5207,32 @@ if (_wrank > 0) {
                 dipy[step_counter] = dipt[1];
                 dipz[step_counter] = dipt[2];
 
-                if (ms->intermolecular_qp[IR] > params->R0) break;
+                if(nmz) {
+                    double L[3];j_monomer(&ms->m1,L);
+                    if(!nmz_history_add(&history,t,dipt,L,ms->m1.II[0],ms->m1.apply_requantization)){cvode_status=-1;break;}
+                    /* Continue through boundary recrossings to an explicitly
+                     * tested escape radius with an outward, torque-free state. */
+                    if(ms->intermolecular_qp[IR]>=params->nmz_escape_radius && ms->intermolecular_qp[IPR]>0 && ms->m1.apply_requantization && torque_monomer(&ms->m1)<ms->m1.torque_limit &&
+                       fabs(pes(ms->intermediate_q)) < 1e-4 * 0.5 * pow(ms->intermolecular_qp[IPR],2)/ms->mu) break;
+                } else if (ms->intermolecular_qp[IR] > params->R0) break;
+            }
+
+            if(nmz) {
+                if(cvode_status) {nmz_failure="integration_or_observable";connected->counts[iter*6+2]++;}
+                else if(step_counter==params->MaxTrajectoryLength) {nmz_failure="length_limit";connected->counts[iter*6+3]++;}
+                else {
+                    trajectory_apply_requantization(&traj);
+                    double L[3];j_monomer(&ms->m1,L);double k=round(hypot(hypot(L[0],L[1]),L[2]));
+                    /* Keep historical (k+1)^2 indexing, but synchronize the
+                     * outgoing effective inertia with its snapped free bin. */
+                    double Beff=B_inv_cm-2*ms->m1.DJ*(k+1)*(k+1);
+                    if(Beff>0)ms->m1.II[0]=ms->m1.II[1]=IIini_m1[0]*B_inv_cm/Beff;
+                    double d[3];extract_q_and_write_into_ms(ms);(*dipole_1)(ms->intermediate_q,d);
+                    history.count--;
+                    if(!nmz_history_add(&history,t,d,L,ms->m1.II[0],1)) {nmz_failure="invalid_final_observable";connected->counts[iter*6+2]++;goto nmz_next;}
+                    if(!nmz_accumulate(connected,iter,&history,2*M_PI*params->R0*params->R0*pr_mu,params->nmz_triangular)) {nmz_failure="asymptote_or_quadrature";connected->counts[iter*6+3]++;}
+                }
+                goto nmz_next;
             }
 
             if (cvode_status) {
@@ -5274,9 +5353,22 @@ if (_wrank > 0) {
                 gsl_histogram_increment(ms->m1.nswitch_histogram.h, ms->m1.req_switch_counter);
             }
 
+nmz_next:
+            if(nmz_failure) {
+                const NmzSample *first=history.count?history.samples:NULL;
+                const NmzSample *last=history.count?history.samples+history.count-1:NULL;
+                fprintf(stderr,"NMZ rejected: reason=%s rank=%d seed=%lu block=%zu attempt=%zu samples=%zu t=%.17g R=%.17g pR=%.17g J_in=%.17g J_out=%.17g I_in=%.17g I_out=%.17g req_out=%d\n",
+                        nmz_failure,_wrank,(unsigned long)ms->seed,iter,traj_counter,history.count,
+                        last?last->t:0.,ms->intermolecular_qp[IR],ms->intermolecular_qp[IPR],
+                        first?first->angular_momentum:NAN,last?last->angular_momentum:NAN,
+                        first?first->inertia:NAN,last?last->inertia:NAN,last?last->requantized:0);
+                fflush(stderr);
+            }
+            if(nmz) arena_rewind(&a,iter_mark);
             traj_counter++;
           }
 
+          if(nmz) continue;
           MPI_Send(sf_iter.data, frequency_array_length, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
 
           if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
@@ -5395,6 +5487,30 @@ if (_wrank > 0) {
 
           arena_rewind(&a, iter_mark);
       }
+    }
+
+    if(nmz) {
+        size_t nn=connected->channels*connected->channels;
+        MPI_Allreduce(MPI_IN_PLACE,connected->q,(int)(connected->blocks*connected->lags*nn),MPI_C_DOUBLE_COMPLEX,MPI_SUM,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,connected->s1,(int)(connected->blocks*nn),MPI_C_DOUBLE_COMPLEX,MPI_SUM,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,connected->counts,(int)(connected->blocks*6),MPI_UINT64_T,MPI_SUM,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,connected->flux,(int)connected->blocks,MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,connected->residence,(int)connected->blocks,MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,connected->incoming,(int)(connected->blocks*connected->channels),MPI_UINT64_T,MPI_SUM,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,connected->outgoing,(int)(connected->blocks*connected->channels),MPI_UINT64_T,MPI_SUM,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,connected->occupancy,(int)connected->blocks,MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,connected->balance,(int)(connected->blocks*connected->channels),MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+        int status=0;uint64_t success=0,failed=0,unresolved=0;
+        for(size_t b=0;b<connected->blocks;++b){success+=connected->counts[b*6+1];failed+=connected->counts[b*6+2];unresolved+=connected->counts[b*6+3];}
+        if(_wrank==0){
+            FILE *out=fopen(params->cf_filename,"w");if(!out)status=1;else{status=!nmz_write(out,connected);if(fclose(out))status=1;}
+            PRINT0("NMZ attempts=%zu successful=%llu failed=%llu unresolved=%llu; saved %s\n",params->total_trajectories,(unsigned long long)success,(unsigned long long)failed,(unsigned long long)unresolved,params->cf_filename);
+        }
+        MPI_Bcast(&status,1,MPI_INT,0,MPI_COMM_WORLD);
+        nmz_free(connected);nmz_history_free(&history);free_trajectory(&traj);
+        for(int k=0;k<3;++k)ms->m1.II[k]=IIini_m1[k];
+        free(dipx);free(dipy);free(dipz);free(sf_total.nu);free(sf_total.data);arena_free(&a);tfs_free_J_table();sb_free(&sb_datetime);
+        return (SFnc){.ntraj=(status||failed||unresolved)?-1:(double)success};
     }
 
     sb_free(&sb_datetime);

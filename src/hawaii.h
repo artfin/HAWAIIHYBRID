@@ -347,6 +347,7 @@ typedef enum {
     CALCULATION_PHASE_SPACE_M2,
     CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING,
     CALCULATION_PARTITION_FUNCTION,
+    CALCULATION_NMZ_FLUX,
     CALCULATION_TYPES_COUNT,
     CALCULATION_MANUAL,
 } CalculationType;
@@ -450,6 +451,12 @@ typedef struct {
 
     double *weight_per_j;      // per-J trajectory weight, array indexed by kappa (1, 2, ..., Jmax)
     size_t  num_weight_per_j;
+
+    /* Connected scattering flux, independent of CFnc and legacy windows. */
+    size_t nmz_kmax, nmz_lags;
+    double nmz_lag_step, nmz_escape_radius;
+    bool nmz_triangular;
+    const char *nmz_provenance;
 
     /* correlation function array ONLY */
     double* partial_partition_function_ratios;
