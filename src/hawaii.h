@@ -61,6 +61,7 @@ int syncfs(int);
 #include "array.h"
 #include "constants.h"
 #include "arena.h"
+#include "vector3.h"
 
 #define IPHI    0 ///< = 0
 #define IPPHI   1 ///< = 1
@@ -243,8 +244,9 @@ typedef struct {
  */
 
 typedef struct {
-    int index;                 ///< Index of monomer within the molecule system (1 or 2)
+    int index;                 ///< One-based index of the monomer within the molecule system.
     MonomerType t;             ///< Type identifier for the monomer.
+    double mass;               ///< Mass in atomic units when using multiple relative orbits.
     double II[3];              ///< Values of inertia tensor.
     double DJ;                 ///< Centrifugal distortion constant.
     
@@ -283,6 +285,26 @@ typedef struct {
 #define DEFAULT_NSWITCH_HISTOGRAM_FILENAME1 "nswitch.dat.1"
 #define DEFAULT_NSWITCH_HISTOGRAM_FILENAME2 "nswitch.dat.2"
 
+enum { ORBITAL_QP_SIZE = 6, MAX_MONOMER_QP_SIZE = ROTOR };
+
+typedef Vector3 OrbitalVector;
+
+typedef struct {
+    OrbitalVector p;
+    OrbitalVector dq[3], dp[3];
+} OrbitalMomentum;
+
+typedef struct {
+    OrbitalMomentum momentum;
+    OrbitalVector other_momentum;
+} OrbitWorkspace;
+
+typedef struct {
+    Monomer monomer;
+    double qp[ORBITAL_QP_SIZE];
+    OrbitWorkspace work;
+} OrbitingMonomer;
+
 /**
  * @struct MoleculeSystem
  *
@@ -303,10 +325,10 @@ typedef struct {
  * `Monomer`'s and coordinates in memory at `intermediate_q` are always in sync.  The function @ref extract_q_and_write_into_ms
  * must be invoked if the contiguous vector of coordinates is desired at a certain point of the program execution.
  */
-typedef struct {
-    double intermolecular_qp[6]; ///< Coordinates and conjugated momenta that correspond to the intermolecular motion (\f$\Phi\f$, \f$p_\Phi\f$, \f$\Theta\f$, \f$p_\Theta\f$, \f$R\f$, \f$p_R\f$) \f$
-    Monomer m1;                  ///< First monomer.
-    Monomer m2;                  ///< Second monomer.
+typedef struct MoleculeSystem {
+    double intermolecular_qp[ORBITAL_QP_SIZE]; ///< Canonical orbit of m2 relative to m1.
+    Monomer m1;                                ///< Reference monomer for all relative orbits.
+    Monomer m2;                                ///< Second monomer, active when monomer_count >= 2.
     double mu;                   ///< Reduced mass of molecule pair.
 
     size_t Q_SIZE;               ///< Total number of coordinates for molecule pair.
@@ -317,9 +339,14 @@ typedef struct {
 
     size_t seed;
 
-    // time_t: time as the number of seconds since the Epoch (1970-01-01)  
-    time_t init_rawtime;         ///< Initialization time represented as the number of seconds since Unix Epoch; set in @ref init_ms.
+    // time_t: time as the number of seconds since the Epoch (1970-01-01)
+    time_t init_rawtime;         ///< Pair initialization time in seconds since the Unix epoch.
     time_t temp_rawtime;         ///< A temporary time field for the time at which the previous iteration of the iterative algorithm was completed; used for tracking elapsed time between iterations.
+    size_t monomer_count;        ///< Number of active monomers, including m1.
+    size_t extra_capacity;
+    OrbitingMonomer *extra; ///< Owned slots for the third and subsequent monomers.
+    OrbitWorkspace m2_orbit_work;
+    void (*add_kinetic_coupling)(struct MoleculeSystem *ms, const double *qp, double *deriv);
 } MoleculeSystem;
 
 /**
@@ -335,7 +362,7 @@ typedef enum {
     PAIR_STATE_COUNT,               ///< Enum counter value (not a valid state). Used for array sizing.
 } PairState;
 
-extern const char *PAIR_STATES[PAIR_STATE_COUNT]; 
+extern const char *PAIR_STATES[PAIR_STATE_COUNT];
 
 typedef enum {
     CALCULATION_NONE,
@@ -348,6 +375,7 @@ typedef enum {
     CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING,
     CALCULATION_PARTITION_FUNCTION,
     CALCULATION_NMZ_FLUX,
+    CALCULATION_ROTOR_BATH_DYNAMICS,
     CALCULATION_TYPES_COUNT,
     CALCULATION_MANUAL,
 } CalculationType;
@@ -457,6 +485,14 @@ typedef struct {
     double nmz_lag_step, nmz_escape_radius;
     bool nmz_triangular;
     const char *nmz_provenance;
+
+    /* Laboratory dipole history and conditional reservoir. */
+    double rotor_bath_escape_radius;
+    double rotor_bath_temperature;
+    double rotor_bath_pressure_bar;
+    double rotor_bath_molecule_mass;
+    double rotor_bath_atom_mass;
+    double rotor_bath_rigid_inertia;
 
     /* correlation function array ONLY */
     double* partial_partition_function_ratios;
@@ -602,11 +638,24 @@ typedef void (*dpesPtr)(double*, double*);
 extern dpesPtr dpes;
 /* ---------------------------------------------------------------------------------------------------------------- */
 
-MoleculeSystem init_ms(double mu, MonomerType t1, MonomerType t2, double *I1, double *I2, size_t seed); 
+MoleculeSystem init_ms(double mu, MonomerType t1, MonomerType t2, double *I1, double *I2, size_t seed);
+size_t resolve_random_seed(size_t seed);
 MoleculeSystem init_ms_from_monomers(double mu, Monomer *m1, Monomer *m2, size_t seed);
+MoleculeSystem init_ms_from_monomers_with_resolved_seed(double mu, Monomer *m1, Monomer *m2,
+                                                        size_t seed);
+void free_monomer(Monomer *monomer);
 void free_ms(MoleculeSystem *ms);
 
+/* Active monomers are zero-based. Only monomers after m1 have relative orbits. */
+Monomer *molecule_system_monomer(MoleculeSystem *ms, size_t index);
+double *molecule_system_orbit(MoleculeSystem *ms, size_t index);
+OrbitWorkspace *molecule_system_orbit_work(MoleculeSystem *ms, size_t index);
+size_t molecule_system_qp_size(const MoleculeSystem *ms);
+
 #ifdef USE_MPI
+struct DriverRunIdentity;
+int run_rotor_bath_dynamics(MoleculeSystem *ms, const CalcParams *params,
+                            const struct DriverRunIdentity *identity);
 CFnc calculate_correlation_and_save(MoleculeSystem *ms, CalcParams *params, double Temperature);
 CFnc calculate_correlation_and_save_tests(MoleculeSystem *ms, CalcParams *params, double Temperature);
 SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSystem *ms, CalcParams *params, double Temperature);
@@ -623,6 +672,7 @@ void get_qp_from_ms(MoleculeSystem *ms, Array *qp);
 // and packs it into "intermediate_q" field. Then this pointer
 // can be passed to potential energy / its derivatives / dipole function 
 void extract_q_and_write_into_ms(MoleculeSystem *ms);
+void extract_orbit_pair_q(MoleculeSystem *ms, size_t index, double *q);
 
 // this function takes the corresponding components of "ms.dVdq" and writes
 // them into "m.dVdq" vectors for each monomer 
@@ -633,16 +683,24 @@ void extract_dVdq_and_write_into_monomers(MoleculeSystem *ms);
 // Then, the first step is to write the phase point (N_Vector y) into the fields of MoleculeSystem
 // using the method "put_qp_into_ms".
 int rhs(realtype t, N_Vector y, N_Vector ydot, void *data);
+void rhsIntermolecular(MoleculeSystem *ms, double *deriv);
+void rhsMonomer(Monomer *m, double *deriv);
 
 Array compute_numerical_derivatives(double (*f)(double *q), double *q, size_t len, size_t order);
 Array compute_numerical_rhs(MoleculeSystem *ms, size_t order); 
 gsl_matrix* compute_numerical_jac(void (*transform_angles)(double *qlab, double *qmol), double *qlab, size_t ninput_coordinates, size_t noutput_coordinates, size_t order);
 
+double monomer_kinetic_energy(const Monomer *monomer);
 double kinetic_energy(MoleculeSystem *ms);
+OrbitalVector orbit_cartesian_momentum(const double orbit[ORBITAL_QP_SIZE],
+                                       OrbitalMomentum *workspace);
 double Hamiltonian(MoleculeSystem *ms);
 
-double generate_normal(double sigma); 
+double generate_open_uniform(void);
+double generate_normal(double sigma);
 
+void linear_rotor_set_isotropic_angles(Monomer *rotor, double azimuth_draw, double polar_draw);
+double linear_rotor_canonical_p_phi(const Monomer *rotor, double local_momentum);
 void q_generator(MoleculeSystem *ms, CalcParams *params);
 void p_generator(MoleculeSystem *ms, double Temperature);
 bool reject(MoleculeSystem *ms, double Temperature, double pesmin);
@@ -650,7 +708,17 @@ bool reject(MoleculeSystem *ms, double Temperature, double pesmin);
 void check_if_requantization_should_be_applied_to_monomer(Monomer *m, size_t step_counter);
 void j_monomer(Monomer *m, double j[3]);
 void j_orbital(MoleculeSystem *ms, double j[3]);
-double torque_monomer(Monomer *m); 
+double rotor_j(MoleculeSystem *ms);
+void rotate_free_linear_rotor(Monomer *m, double elapsed);
+double set_incoming_pair_orbit(double qp[ORBITAL_QP_SIZE], double mu, double radius, double impact,
+                               double speed, OrbitalVector direction, double direction_phi,
+                               double impact_phi);
+double sample_flux_weighted_speed(double sigma);
+double mean_maxwell_relative_speed(double speed, double sigma);
+double sample_incoming_pair_orbit(double qp[ORBITAL_QP_SIZE], double mu, double radius,
+                                  double sigma);
+double torque_monomer(Monomer *m);
+double rotor_effective_inertia(double inertia, double distortion, double kappa);
 double find_closest_integer(double j);
 double find_closest_half_integer(double j); 
 

@@ -1,0 +1,4 @@
+CO_AR_PES {
+    global: pes_lab; dpes_lab;
+    local: *;
+};

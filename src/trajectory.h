@@ -15,38 +15,48 @@
 #include <cvode/cvode_direct.h>
 #include <sundials/sundials_types.h>
 
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-extern int rhs(realtype t, N_Vector y, N_Vector ydot, void * user_data);
+extern int rhs(realtype t, N_Vector y, N_Vector ydot, void *user_data);
 
-typedef struct Trajectory
-{
-    size_t DIM; ///< Number of Hamilton's equations of motion (system dimension). 
-    size_t mxsteps; ///< Maximum number of internal time steps for the solver.
-    N_Vector y; ///< Internal phase-space vector (current step of the system).
-    N_Vector abstol; ///< Absolute tolerance for each variable in the ODE system.
-    realtype reltol; ///< Relative tolerance for the ODE solver.
-    SUNMatrix A; ///< Matrix structure for storing jacobian information. 
-    SUNLinearSolver LS; ///< Linear solver object for the ODE system.
-    void *cvode_mem; ///< Pointer to the CVODE memory block (solver internal state).
-    // 
-    Array temp_qp;  ///< Temporary storage array for coordinates and momenta during trajectory propagation.
-    MoleculeSystem* ms; ///< Pointer to MoleculeSystem.
-    N_Vector ic; ///< Initial conditions for the trajectory.
-    // -- energy conservation 
-    bool check_energy_conservation; ///< Flag indicating whether to monitor energy conservation during trajectory propagation.
-    double E0; ///< Initial total energy of the system (used for conservation checks).
+struct TrajectorySolver;
+
+typedef struct Trajectory {
+    size_t DIM;                       ///< Canonical dimension of the current solver.
+    struct TrajectorySolver *solvers; ///< Owns the CVODE resources for each dimension.
+    size_t mxsteps;                   ///< Maximum number of internal time steps for the solver.
+    N_Vector y;                       ///< Phase-space vector borrowed from the current solver.
+    N_Vector abstol;                  ///< Absolute tolerance for each variable in the ODE system.
+    realtype reltol;                  ///< Relative tolerance for the ODE solver.
+    SUNMatrix A;                      ///< Matrix structure for storing jacobian information.
+    SUNLinearSolver LS;               ///< Linear solver object for the ODE system.
+    void *cvode_mem;                  ///< CVODE memory borrowed from the current solver.
+    //
+    Array temp_qp;      ///< Temporary storage array for coordinates and momenta during trajectory
+                        ///< propagation.
+    MoleculeSystem *ms; ///< Pointer to MoleculeSystem.
+    N_Vector ic;        ///< Initial conditions for the trajectory.
+    // -- energy conservation
+    bool check_energy_conservation; ///< Flag indicating whether to monitor energy conservation
+                                    ///< during trajectory propagation.
+    double E0;     ///< Initial total energy of the system (used for conservation checks).
     double E_last; ///< Energy value from the last computed step (for tracking changes in energy).
+    bool (*project_step)(MoleculeSystem *ms); ///< Optional projection of the integrated state.
     void (*step_observer)(const struct Trajectory *traj, double t, void *user_data);
     void *step_observer_data;
+
+    double stop_time; ///< Optional CVODE stop time in atomic units.
 } Trajectory;
 
-Trajectory init_trajectory(MoleculeSystem *ms, double reltol); 
+Trajectory init_trajectory_state(MoleculeSystem *ms, double reltol);
+Trajectory init_trajectory(MoleculeSystem *ms, double reltol);
+int reset_trajectory_from_system(Trajectory *traj, double time);
+void check_cvode_status(int status, const char *operation);
 void free_trajectory(Trajectory *traj);
 
+bool monomer_apply_requantization(Monomer *monomer);
 bool trajectory_apply_requantization(Trajectory *traj);
 void trajectory_reinit(Trajectory *traj);
 int make_step(Trajectory *traj, double tout, double *t);
@@ -54,10 +64,10 @@ int make_step(Trajectory *traj, double tout, double *t);
 void set_initial_condition(Trajectory *traj, Array qp);
 N_Vector make_vector(int size);
 void set_tolerance(Trajectory *traj, double tolerance);
-void trajectory_set_step_observer(
-    Trajectory *traj,
-    void (*observer)(const Trajectory *traj, double t, void *user_data),
-    void *user_data);
+void trajectory_set_step_observer(Trajectory *traj,
+                                  void (*observer)(const Trajectory *traj, double t,
+                                                   void *user_data),
+                                  void *user_data);
 
 void reinit_trajectory(Trajectory *traj, double t);
 
@@ -68,7 +78,7 @@ void reinit_trajectory(Trajectory *traj, double t);
 #endif // TRAJECTORY_H_
 
 /*
- *  Copyright (C) 2026 A.Finenko & D.Chistikov 
+ *  Copyright (C) 2026 A.Finenko & D.Chistikov
  *  Distributed under the GNU General Public License, version 3
  *
  * This program is free software: you can redistribute it and/or modify
@@ -83,4 +93,4 @@ void reinit_trajectory(Trajectory *traj, double t);
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
- */       
+ */

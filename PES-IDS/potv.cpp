@@ -1,5 +1,9 @@
 #include "angles_handler.hpp"
 #include "constants.h"
+#ifdef COAR_CACHE_GRADIENT
+#include <cstdint>
+#include <cstring>
+#endif
 
 // В работе Pedersen написано, что потенциал предполагает, что theta_m = 0 отвечает C-O-Ar, а theta_m = Pi  —  O-C-Ar, где theta_m определен как угол между вектором от C к О и вектором, 
 // соединяющим центр масс CO и Ar. В лабораторной системе координат мы вправе двумя способами выбрать углы (phi1t, theta1t). В ситуации theta1t = 0 молекула ориентирована вдоль оси OZ и 
@@ -43,9 +47,36 @@ double pes_lab(double *q) {
     double r;
 	potv(&r, &_r1, &_r2, &_xcos2);
 	return r;
-} 
+}
 
+/**
+ * @brief Evaluate the laboratory gradient of the CO--Ar PES.
+ *
+ * The cached build used by mini-MD reuses gradients for identical coordinates
+ * during CVODE Jacobian evaluations. Pair dynamics uses the same gradient.
+ * @param[in] q Pair coordinates (four angles in radians and distance in bohr).
+ * @param[out] dpesdq Derivatives in the coordinate order, in Hartree per unit.
+ */
 void dpes_lab(double *q, double *dpesdq) {
+#ifdef COAR_CACHE_GRADIENT
+    // CVODE often changes only momenta while evaluating the Jacobian.
+    struct Gradient {
+        double q[5], value[5];
+        bool valid;
+    };
+    static thread_local Gradient cache[128];
+    std::uint64_t hash = 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < 5; ++i) {
+        std::uint64_t bits;
+        std::memcpy(&bits, q + i, sizeof(bits));
+        hash ^= bits + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+    }
+    Gradient &entry = cache[(hash ^ (hash >> 29)) & 127];
+    if (entry.valid && std::memcmp(entry.q, q, sizeof(entry.q)) == 0) {
+        std::memcpy(dpesdq, entry.value, sizeof(entry.value));
+        return;
+    }
+#endif
     static Eigen::Matrix<double, 5, 5> jac;
     static Eigen::Matrix<double, 5, 1> derivatives_mol, derivatives_lab; 
     static double qmol[5];
@@ -87,6 +118,11 @@ void dpes_lab(double *q, double *dpesdq) {
     
     derivatives_lab = jac * derivatives_mol;
     Eigen::VectorXd::Map(dpesdq, 5) = derivatives_lab;
+#ifdef COAR_CACHE_GRADIENT
+    std::memcpy(entry.q, q, sizeof(entry.q));
+    std::memcpy(entry.value, dpesdq, sizeof(entry.value));
+    entry.valid = true;
+#endif
 }
 }
 

@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -5,6 +7,7 @@
 #include <errno.h>
 #include <string.h>
 #include <assert.h>
+#include <float.h>
 #include <ctype.h>
 #include <inttypes.h>
 #include <dlfcn.h>
@@ -20,6 +23,8 @@
 #include "hep_hawaii.h"
 #include "loess.hpp"
 #include "nmz.h"
+#include "file_sha256.h"
+#include "mini_md_trace.h"
 #include <limits.h>
 
 #define FLAG_IMPLEMENTATION
@@ -98,10 +103,17 @@ typedef struct {
 } Output_Config;
 
 typedef struct {
+    const char *mode;
+    double escape_radius;
+    size_t seed;
+} CoarInput;
+
+typedef struct {
     const char* project_name;
     const char* output_filename;
     OverwritePolicy overwrite_policy;
     double reduced_mass;
+    double molecule_mass, atom_mass, pressure_bar;
     double Temperature;
     double *temperatures;
     size_t num_temperatures;
@@ -109,6 +121,7 @@ typedef struct {
     const char* so_dipole_1;
     const char* so_dipole_2;
     const char* so_envelope;
+    CoarInput coar;
 } InputBlock;
 
 typedef struct {
@@ -187,6 +200,9 @@ typedef enum {
     KEYWORD_CALCULATION_TYPE,
     KEYWORD_PAIR_STATE,
     KEYWORD_PAIR_REDUCED_MASS,
+    KEYWORD_MOLECULE_MASS,
+    KEYWORD_ATOM_MASS,
+    KEYWORD_PRESSURE_BAR,
     KEYWORD_SO_POTENTIAL,
     KEYWORD_SO_DIPOLE,
     KEYWORD_SO_DIPOLE_1,
@@ -200,10 +216,10 @@ typedef enum {
     KEYWORD_TEMPERATURE,
     KEYWORD_TEMPERATURES,
     KEYWORD_SATELLITE_TEMPERATURES,
-    
+
     KEYWORD_NITERATIONS,
     KEYWORD_TOTAL_TRAJECTORIES,
-    
+
     KEYWORD_CVODE_TOLERANCE,
     KEYWORD_SAMPLING_TIME,
     KEYWORD_MAXTRAJECTORYLENGTH,
@@ -219,7 +235,7 @@ typedef enum {
     KEYWORD_HEP_M2_NPOINTS,
     KEYWORD_HEP_PPF_NITERATIONS,
     KEYWORD_HEP_PPF_NPOINTS,
-    
+
     KEYWORD_SF_FILENAME,
     KEYWORD_CF_FILENAME,
     KEYWORD_CF_FILENAMES,
@@ -240,7 +256,9 @@ typedef enum {
     KEYWORD_NMZ_LAG_STEP,
     KEYWORD_NMZ_ESCAPE_RADIUS,
     KEYWORD_NMZ_TRIANGULAR,
-
+    KEYWORD_COAR_MODE,
+    KEYWORD_COAR_SEED,
+    KEYWORD_COAR_ESCAPE_RADIUS,
 
     /* MONOMER BLOCK */
     KEYWORD_MONOMER_TYPE,
@@ -248,18 +266,18 @@ typedef enum {
     KEYWORD_II,
 
     KEYWORD_INITIAL_J,
-    
+
     KEYWORD_TORQUE_CACHE_LEN,
     KEYWORD_TORQUE_LIMIT,
-    
-    KEYWORD_NSWITCH_HISTOGRAM_BINS, 
+
+    KEYWORD_NSWITCH_HISTOGRAM_BINS,
     KEYWORD_NSWITCH_HISTOGRAM_MAX,
     KEYWORD_NSWITCH_HISTOGRAM_FILENAME,
-    
+
     KEYWORD_JINI_HISTOGRAM_BINS,
     KEYWORD_JINI_HISTOGRAM_MAX,
     KEYWORD_JINI_HISTOGRAM_FILENAME,
-    
+
     KEYWORD_JFIN_HISTOGRAM_BINS,
     KEYWORD_JFIN_HISTOGRAM_MAX,
     KEYWORD_JFIN_HISTOGRAM_FILENAME,
@@ -277,153 +295,165 @@ static double DEFAULT_WINDOW_SIZE_STEP = 0.1;
 static size_t DEFAULT_WINDOW_SIZE_DELAY = 10;
 static size_t DEFAULT_WINDOW_SIZE_CAP = 0;
 
-const char* KEYWORDS[KEYWORD_COUNT] = {
-    [KEYWORD_PROJECT_NAME]                    = "PROJECT_NAME",
-    [KEYWORD_OUTPUT_FILENAME]                 = "OUTPUT_FILENAME",
-    [KEYWORD_CALCULATION_TYPE]                = "CALCULATION_TYPE",
-    [KEYWORD_PAIR_STATE]                      = "PAIR_STATE",
-    [KEYWORD_PAIR_REDUCED_MASS]               = "PAIR_REDUCED_MASS",
-    [KEYWORD_SO_POTENTIAL]                    = "SO_POTENTIAL",
-    [KEYWORD_SO_DIPOLE]                       = "SO_DIPOLE",
-    [KEYWORD_SO_DIPOLE_1]                     = "SO_DIPOLE.1",
-    [KEYWORD_SO_DIPOLE_2]                     = "SO_DIPOLE.2",
-    [KEYWORD_TRANSLATIONAL_ENVELOPE]          = "TRANSLATIONAL_ENVELOPE",
-    [KEYWORD_ENVELOPE_CHANNELS]               = "ENVELOPE_CHANNELS",
-    [KEYWORD_SO_ENVELOPE]                     = "SO_ENVELOPE",
-    [KEYWORD_ENVELOPE_WINDOW]                 = "ENVELOPE_WINDOW",
-    [KEYWORD_ENVELOPE_DIAGNOSTICS]            = "ENVELOPE_DIAGNOSTICS",
-    [KEYWORD_TEMPERATURE]                     = "TEMPERATURE",
-    [KEYWORD_TEMPERATURES]                    = "TEMPERATURES",
-    [KEYWORD_SATELLITE_TEMPERATURES]          = "SATELLITE_TEMPERATURES",
-    [KEYWORD_NITERATIONS]                     = "NITERATIONS",
-    [KEYWORD_TOTAL_TRAJECTORIES]              = "TOTAL_TRAJECTORIES",
-    [KEYWORD_CVODE_TOLERANCE]                 = "CVODE_TOLERANCE",
-    [KEYWORD_SAMPLING_TIME]                   = "SAMPLING_TIME",
-    [KEYWORD_MAXTRAJECTORYLENGTH]             = "MAXTRAJECTORYLENGTH",
-    [KEYWORD_SAMPLER_RMIN]                    = "SAMPLER_RMIN",
-    [KEYWORD_SAMPLER_RMAX]                    = "SAMPLER_RMAX",
-    [KEYWORD_PESMIN]                          = "PESMIN",
-    [KEYWORD_INITIALM0_NPOINTS]               = "INITIALM0_NPOINTS",
-    [KEYWORD_INITIALM2_NPOINTS]               = "INITIALM2_NPOINTS",
-    [KEYWORD_HEP_M0_NPOINTS]                  = "HEP_M0_NPOINTS",
-    [KEYWORD_HEP_M0_NITERATIONS]              = "HEP_M0_NITERATIONS",
-    [KEYWORD_HEP_M2_NPOINTS]                  = "HEP_M2_NPOINTS",
-    [KEYWORD_HEP_M2_NITERATIONS]              = "HEP_M2_NITERATIONS",
-    [KEYWORD_HEP_PPF_NITERATIONS]             = "HEP_PPF_NITERATIONS",
-    [KEYWORD_HEP_PPF_NPOINTS]                 = "HEP_PPF_NPOINTS",
-    [KEYWORD_SF_FILENAME]                     = "SF_FILENAME",
-    [KEYWORD_CF_FILENAME]                     = "CF_FILENAME",
-    [KEYWORD_CF_FILENAMES]                    = "CF_FILENAMES",
-    [KEYWORD_R0]                              = "R0",
-    [KEYWORD_RCUT]                            = "RCUT",
+const char *KEYWORDS[KEYWORD_COUNT] = {
+    [KEYWORD_PROJECT_NAME] = "PROJECT_NAME",
+    [KEYWORD_OUTPUT_FILENAME] = "OUTPUT_FILENAME",
+    [KEYWORD_CALCULATION_TYPE] = "CALCULATION_TYPE",
+    [KEYWORD_PAIR_STATE] = "PAIR_STATE",
+    [KEYWORD_PAIR_REDUCED_MASS] = "PAIR_REDUCED_MASS",
+    [KEYWORD_MOLECULE_MASS] = "MOLECULE_MASS",
+    [KEYWORD_ATOM_MASS] = "ATOM_MASS",
+    [KEYWORD_PRESSURE_BAR] = "PRESSURE_BAR",
+    [KEYWORD_SO_POTENTIAL] = "SO_POTENTIAL",
+    [KEYWORD_SO_DIPOLE] = "SO_DIPOLE",
+    [KEYWORD_SO_DIPOLE_1] = "SO_DIPOLE.1",
+    [KEYWORD_SO_DIPOLE_2] = "SO_DIPOLE.2",
+    [KEYWORD_TRANSLATIONAL_ENVELOPE] = "TRANSLATIONAL_ENVELOPE",
+    [KEYWORD_ENVELOPE_CHANNELS] = "ENVELOPE_CHANNELS",
+    [KEYWORD_SO_ENVELOPE] = "SO_ENVELOPE",
+    [KEYWORD_ENVELOPE_WINDOW] = "ENVELOPE_WINDOW",
+    [KEYWORD_ENVELOPE_DIAGNOSTICS] = "ENVELOPE_DIAGNOSTICS",
+    [KEYWORD_TEMPERATURE] = "TEMPERATURE",
+    [KEYWORD_TEMPERATURES] = "TEMPERATURES",
+    [KEYWORD_SATELLITE_TEMPERATURES] = "SATELLITE_TEMPERATURES",
+    [KEYWORD_NITERATIONS] = "NITERATIONS",
+    [KEYWORD_TOTAL_TRAJECTORIES] = "TOTAL_TRAJECTORIES",
+    [KEYWORD_CVODE_TOLERANCE] = "CVODE_TOLERANCE",
+    [KEYWORD_SAMPLING_TIME] = "SAMPLING_TIME",
+    [KEYWORD_MAXTRAJECTORYLENGTH] = "MAXTRAJECTORYLENGTH",
+    [KEYWORD_SAMPLER_RMIN] = "SAMPLER_RMIN",
+    [KEYWORD_SAMPLER_RMAX] = "SAMPLER_RMAX",
+    [KEYWORD_PESMIN] = "PESMIN",
+    [KEYWORD_INITIALM0_NPOINTS] = "INITIALM0_NPOINTS",
+    [KEYWORD_INITIALM2_NPOINTS] = "INITIALM2_NPOINTS",
+    [KEYWORD_HEP_M0_NPOINTS] = "HEP_M0_NPOINTS",
+    [KEYWORD_HEP_M0_NITERATIONS] = "HEP_M0_NITERATIONS",
+    [KEYWORD_HEP_M2_NPOINTS] = "HEP_M2_NPOINTS",
+    [KEYWORD_HEP_M2_NITERATIONS] = "HEP_M2_NITERATIONS",
+    [KEYWORD_HEP_PPF_NITERATIONS] = "HEP_PPF_NITERATIONS",
+    [KEYWORD_HEP_PPF_NPOINTS] = "HEP_PPF_NPOINTS",
+    [KEYWORD_SF_FILENAME] = "SF_FILENAME",
+    [KEYWORD_CF_FILENAME] = "CF_FILENAME",
+    [KEYWORD_CF_FILENAMES] = "CF_FILENAMES",
+    [KEYWORD_R0] = "R0",
+    [KEYWORD_RCUT] = "RCUT",
     [KEYWORD_PARTIAL_PARTITION_FUNCTION_RATIO] = "PARTIAL_PARTITION_FUNCTION_RATIO",
     [KEYWORD_PARTIAL_PARTITION_FUNCTION_RATIOS] = "PARTIAL_PARTITION_FUNCTION_RATIOS",
-    [KEYWORD_APPROXIMATEFREQUENCYMAX]         = "APPROXIMATEFREQUENCYMAX",
-    [KEYWORD_ODD_J_SPIN_WEIGHT]               = "ODD_J_SPIN_WEIGHT",
-    [KEYWORD_EVEN_J_SPIN_WEIGHT]              = "EVEN_J_SPIN_WEIGHT",
-    [KEYWORD_IDENTICAL_MONOMERS]              = "IDENTICAL_MONOMERS",
-    [KEYWORD_ACCELERATE_AVERAGING]            = "ACCELERATE_AVERAGING",
+    [KEYWORD_APPROXIMATEFREQUENCYMAX] = "APPROXIMATEFREQUENCYMAX",
+    [KEYWORD_ODD_J_SPIN_WEIGHT] = "ODD_J_SPIN_WEIGHT",
+    [KEYWORD_EVEN_J_SPIN_WEIGHT] = "EVEN_J_SPIN_WEIGHT",
+    [KEYWORD_IDENTICAL_MONOMERS] = "IDENTICAL_MONOMERS",
+    [KEYWORD_ACCELERATE_AVERAGING] = "ACCELERATE_AVERAGING",
     [KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS] = "AVERAGE_TIME_BETWEEN_COLLISIONS",
     [KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J] = "AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J",
-    [KEYWORD_WEIGHT_PER_J]                        = "WEIGHT_PER_J",
+    [KEYWORD_WEIGHT_PER_J] = "WEIGHT_PER_J",
     [KEYWORD_NMZ_KMAX] = "NMZ_KMAX",
     [KEYWORD_NMZ_LAGS] = "NMZ_LAGS",
     [KEYWORD_NMZ_LAG_STEP] = "NMZ_LAG_STEP",
     [KEYWORD_NMZ_ESCAPE_RADIUS] = "NMZ_ESCAPE_RADIUS",
     [KEYWORD_NMZ_TRIANGULAR] = "NMZ_TRIANGULAR",
+    [KEYWORD_COAR_MODE] = "COAR_MODE",
+    [KEYWORD_COAR_SEED] = "COAR_SEED",
+    [KEYWORD_COAR_ESCAPE_RADIUS] = "COAR_ESCAPE_RADIUS",
     /* MONOMER BLOCK */
-    [KEYWORD_MONOMER_TYPE]                    = "MONOMER_TYPE",
-    [KEYWORD_DJ]                              = "DJ",
-    [KEYWORD_II]                              = "II",
-    [KEYWORD_INITIAL_J]                       = "INITIAL_J",
-    [KEYWORD_TORQUE_CACHE_LEN]                = "TORQUE_CACHE_LEN",
-    [KEYWORD_TORQUE_LIMIT]                    = "TORQUE_LIMIT",
-    [KEYWORD_NSWITCH_HISTOGRAM_BINS]          = "NSWITCH_HISTOGRAM_BINS",
-    [KEYWORD_NSWITCH_HISTOGRAM_MAX]           = "NSWITCH_HISTOGRAM_MAX",
-    [KEYWORD_NSWITCH_HISTOGRAM_FILENAME]      = "NSWITCH_HISTOGRAM_FILENAME",
-    [KEYWORD_JINI_HISTOGRAM_BINS]             = "JINI_HISTOGRAM_BINS",
-    [KEYWORD_JINI_HISTOGRAM_MAX]              = "JINI_HISTOGRAM_MAX",
-    [KEYWORD_JINI_HISTOGRAM_FILENAME]         = "JINI_HISTOGRAM_FILENAME",
-    [KEYWORD_JFIN_HISTOGRAM_BINS]             = "JFIN_HISTOGRAM_BINS",
-    [KEYWORD_JFIN_HISTOGRAM_MAX]              = "JFIN_HISTOGRAM_MAX",
-    [KEYWORD_JFIN_HISTOGRAM_FILENAME]         = "JFIN_HISTOGRAM_FILENAME",
+    [KEYWORD_MONOMER_TYPE] = "MONOMER_TYPE",
+    [KEYWORD_DJ] = "DJ",
+    [KEYWORD_II] = "II",
+    [KEYWORD_INITIAL_J] = "INITIAL_J",
+    [KEYWORD_TORQUE_CACHE_LEN] = "TORQUE_CACHE_LEN",
+    [KEYWORD_TORQUE_LIMIT] = "TORQUE_LIMIT",
+    [KEYWORD_NSWITCH_HISTOGRAM_BINS] = "NSWITCH_HISTOGRAM_BINS",
+    [KEYWORD_NSWITCH_HISTOGRAM_MAX] = "NSWITCH_HISTOGRAM_MAX",
+    [KEYWORD_NSWITCH_HISTOGRAM_FILENAME] = "NSWITCH_HISTOGRAM_FILENAME",
+    [KEYWORD_JINI_HISTOGRAM_BINS] = "JINI_HISTOGRAM_BINS",
+    [KEYWORD_JINI_HISTOGRAM_MAX] = "JINI_HISTOGRAM_MAX",
+    [KEYWORD_JINI_HISTOGRAM_FILENAME] = "JINI_HISTOGRAM_FILENAME",
+    [KEYWORD_JFIN_HISTOGRAM_BINS] = "JFIN_HISTOGRAM_BINS",
+    [KEYWORD_JFIN_HISTOGRAM_MAX] = "JFIN_HISTOGRAM_MAX",
+    [KEYWORD_JFIN_HISTOGRAM_FILENAME] = "JFIN_HISTOGRAM_FILENAME",
     /* PROCESSING BLOCK */
-    [KEYWORD_SPECTRUM_FREQUENCY_MAX]          = "SPECTRUM_FREQUENCY_MAX",
-}; 
-static_assert(KEYWORD_COUNT == 69, "");
+    [KEYWORD_SPECTRUM_FREQUENCY_MAX] = "SPECTRUM_FREQUENCY_MAX",
+};
+static_assert(KEYWORD_COUNT == 75, "");
 
 Token_Type EXPECT_TOKEN_AFTER_KEYWORD[KEYWORD_COUNT] = {
-    [KEYWORD_PROJECT_NAME]                    = TOKEN_DQSTRING,
-    [KEYWORD_OUTPUT_FILENAME]                 = TOKEN_DQSTRING,
-    [KEYWORD_CALCULATION_TYPE]                = TOKEN_STRING,
-    [KEYWORD_PAIR_STATE]                      = TOKEN_STRING,
-    [KEYWORD_PAIR_REDUCED_MASS]               = TOKEN_FLOAT,
-    [KEYWORD_SO_POTENTIAL]                    = TOKEN_DQSTRING,
-    [KEYWORD_SO_DIPOLE]                       = TOKEN_DQSTRING,
-    [KEYWORD_SO_DIPOLE_1]                     = TOKEN_DQSTRING,
-    [KEYWORD_SO_DIPOLE_2]                     = TOKEN_DQSTRING,
-    [KEYWORD_TRANSLATIONAL_ENVELOPE]          = TOKEN_BOOLEAN,
-    [KEYWORD_ENVELOPE_CHANNELS]               = TOKEN_INTEGER,
-    [KEYWORD_SO_ENVELOPE]                     = TOKEN_DQSTRING,
-    [KEYWORD_ENVELOPE_WINDOW]                 = TOKEN_STRING,
-    [KEYWORD_ENVELOPE_DIAGNOSTICS]            = TOKEN_BOOLEAN,
-    [KEYWORD_TEMPERATURE]                     = TOKEN_FLOAT,
-    [KEYWORD_TEMPERATURES]                    = TOKEN_OCURLY,
-    [KEYWORD_SATELLITE_TEMPERATURES]          = TOKEN_OCURLY,
-    [KEYWORD_NITERATIONS]                     = TOKEN_INTEGER,
-    [KEYWORD_TOTAL_TRAJECTORIES]              = TOKEN_INTEGER,
-    [KEYWORD_CVODE_TOLERANCE]                 = TOKEN_FLOAT,
-    [KEYWORD_SAMPLING_TIME]                   = TOKEN_FLOAT,
-    [KEYWORD_MAXTRAJECTORYLENGTH]             = TOKEN_INTEGER,
-    [KEYWORD_SAMPLER_RMIN]                    = TOKEN_FLOAT,
-    [KEYWORD_SAMPLER_RMAX]                    = TOKEN_FLOAT,
-    [KEYWORD_PESMIN]                          = TOKEN_FLOAT,
-    [KEYWORD_INITIALM0_NPOINTS]               = TOKEN_INTEGER,
-    [KEYWORD_INITIALM2_NPOINTS]               = TOKEN_INTEGER,
-    [KEYWORD_HEP_M0_NPOINTS]                  = TOKEN_INTEGER,
-    [KEYWORD_HEP_M0_NITERATIONS]              = TOKEN_INTEGER,
-    [KEYWORD_HEP_M2_NPOINTS]                  = TOKEN_INTEGER,
-    [KEYWORD_HEP_M2_NITERATIONS]              = TOKEN_INTEGER,
-    [KEYWORD_HEP_PPF_NPOINTS]                 = TOKEN_INTEGER,
-    [KEYWORD_HEP_PPF_NITERATIONS]             = TOKEN_INTEGER,
-    [KEYWORD_SF_FILENAME]                     = TOKEN_DQSTRING,
-    [KEYWORD_CF_FILENAME]                     = TOKEN_DQSTRING,
-    [KEYWORD_CF_FILENAMES]                    = TOKEN_OCURLY,
-    [KEYWORD_R0]                              = TOKEN_FLOAT,
-    [KEYWORD_RCUT]                            = TOKEN_FLOAT,
+    [KEYWORD_PROJECT_NAME] = TOKEN_DQSTRING,
+    [KEYWORD_OUTPUT_FILENAME] = TOKEN_DQSTRING,
+    [KEYWORD_CALCULATION_TYPE] = TOKEN_STRING,
+    [KEYWORD_PAIR_STATE] = TOKEN_STRING,
+    [KEYWORD_PAIR_REDUCED_MASS] = TOKEN_FLOAT,
+    [KEYWORD_MOLECULE_MASS] = TOKEN_FLOAT,
+    [KEYWORD_ATOM_MASS] = TOKEN_FLOAT,
+    [KEYWORD_PRESSURE_BAR] = TOKEN_FLOAT,
+    [KEYWORD_SO_POTENTIAL] = TOKEN_DQSTRING,
+    [KEYWORD_SO_DIPOLE] = TOKEN_DQSTRING,
+    [KEYWORD_SO_DIPOLE_1] = TOKEN_DQSTRING,
+    [KEYWORD_SO_DIPOLE_2] = TOKEN_DQSTRING,
+    [KEYWORD_TRANSLATIONAL_ENVELOPE] = TOKEN_BOOLEAN,
+    [KEYWORD_ENVELOPE_CHANNELS] = TOKEN_INTEGER,
+    [KEYWORD_SO_ENVELOPE] = TOKEN_DQSTRING,
+    [KEYWORD_ENVELOPE_WINDOW] = TOKEN_STRING,
+    [KEYWORD_ENVELOPE_DIAGNOSTICS] = TOKEN_BOOLEAN,
+    [KEYWORD_TEMPERATURE] = TOKEN_FLOAT,
+    [KEYWORD_TEMPERATURES] = TOKEN_OCURLY,
+    [KEYWORD_SATELLITE_TEMPERATURES] = TOKEN_OCURLY,
+    [KEYWORD_NITERATIONS] = TOKEN_INTEGER,
+    [KEYWORD_TOTAL_TRAJECTORIES] = TOKEN_INTEGER,
+    [KEYWORD_CVODE_TOLERANCE] = TOKEN_FLOAT,
+    [KEYWORD_SAMPLING_TIME] = TOKEN_FLOAT,
+    [KEYWORD_MAXTRAJECTORYLENGTH] = TOKEN_INTEGER,
+    [KEYWORD_SAMPLER_RMIN] = TOKEN_FLOAT,
+    [KEYWORD_SAMPLER_RMAX] = TOKEN_FLOAT,
+    [KEYWORD_PESMIN] = TOKEN_FLOAT,
+    [KEYWORD_INITIALM0_NPOINTS] = TOKEN_INTEGER,
+    [KEYWORD_INITIALM2_NPOINTS] = TOKEN_INTEGER,
+    [KEYWORD_HEP_M0_NPOINTS] = TOKEN_INTEGER,
+    [KEYWORD_HEP_M0_NITERATIONS] = TOKEN_INTEGER,
+    [KEYWORD_HEP_M2_NPOINTS] = TOKEN_INTEGER,
+    [KEYWORD_HEP_M2_NITERATIONS] = TOKEN_INTEGER,
+    [KEYWORD_HEP_PPF_NPOINTS] = TOKEN_INTEGER,
+    [KEYWORD_HEP_PPF_NITERATIONS] = TOKEN_INTEGER,
+    [KEYWORD_SF_FILENAME] = TOKEN_DQSTRING,
+    [KEYWORD_CF_FILENAME] = TOKEN_DQSTRING,
+    [KEYWORD_CF_FILENAMES] = TOKEN_OCURLY,
+    [KEYWORD_R0] = TOKEN_FLOAT,
+    [KEYWORD_RCUT] = TOKEN_FLOAT,
     [KEYWORD_PARTIAL_PARTITION_FUNCTION_RATIO] = TOKEN_FLOAT,
     [KEYWORD_PARTIAL_PARTITION_FUNCTION_RATIOS] = TOKEN_OCURLY,
-    [KEYWORD_APPROXIMATEFREQUENCYMAX]         = TOKEN_FLOAT,
-    [KEYWORD_ODD_J_SPIN_WEIGHT]               = TOKEN_FLOAT,
-    [KEYWORD_EVEN_J_SPIN_WEIGHT]              = TOKEN_FLOAT,
-    [KEYWORD_IDENTICAL_MONOMERS]              = TOKEN_BOOLEAN,
-    [KEYWORD_ACCELERATE_AVERAGING]            = TOKEN_BOOLEAN,
+    [KEYWORD_APPROXIMATEFREQUENCYMAX] = TOKEN_FLOAT,
+    [KEYWORD_ODD_J_SPIN_WEIGHT] = TOKEN_FLOAT,
+    [KEYWORD_EVEN_J_SPIN_WEIGHT] = TOKEN_FLOAT,
+    [KEYWORD_IDENTICAL_MONOMERS] = TOKEN_BOOLEAN,
+    [KEYWORD_ACCELERATE_AVERAGING] = TOKEN_BOOLEAN,
     [KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS] = TOKEN_FLOAT,
     [KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J] = TOKEN_OCURLY,
-    [KEYWORD_WEIGHT_PER_J]                        = TOKEN_OCURLY,
+    [KEYWORD_WEIGHT_PER_J] = TOKEN_OCURLY,
     [KEYWORD_NMZ_KMAX] = TOKEN_INTEGER,
     [KEYWORD_NMZ_LAGS] = TOKEN_INTEGER,
     [KEYWORD_NMZ_LAG_STEP] = TOKEN_FLOAT,
     [KEYWORD_NMZ_ESCAPE_RADIUS] = TOKEN_FLOAT,
     [KEYWORD_NMZ_TRIANGULAR] = TOKEN_BOOLEAN,
+    [KEYWORD_COAR_MODE] = TOKEN_DQSTRING,
+    [KEYWORD_COAR_SEED] = TOKEN_INTEGER,
+    [KEYWORD_COAR_ESCAPE_RADIUS] = TOKEN_FLOAT,
     /* MONOMER BLOCK */
-    [KEYWORD_MONOMER_TYPE]                    = TOKEN_STRING,
-    [KEYWORD_DJ]                              = TOKEN_FLOAT,
-    [KEYWORD_II]                              = TOKEN_OCURLY,
-    [KEYWORD_INITIAL_J]                       = TOKEN_FLOAT,
-    [KEYWORD_TORQUE_CACHE_LEN]                = TOKEN_INTEGER,
-    [KEYWORD_TORQUE_LIMIT]                    = TOKEN_FLOAT,
-    [KEYWORD_NSWITCH_HISTOGRAM_BINS]          = TOKEN_INTEGER,
-    [KEYWORD_NSWITCH_HISTOGRAM_MAX]           = TOKEN_FLOAT,
-    [KEYWORD_NSWITCH_HISTOGRAM_FILENAME]      = TOKEN_DQSTRING,
-    [KEYWORD_JINI_HISTOGRAM_BINS]             = TOKEN_INTEGER,
-    [KEYWORD_JINI_HISTOGRAM_MAX]              = TOKEN_FLOAT,
-    [KEYWORD_JINI_HISTOGRAM_FILENAME]         = TOKEN_DQSTRING,
-    [KEYWORD_JFIN_HISTOGRAM_BINS]             = TOKEN_INTEGER,
-    [KEYWORD_JFIN_HISTOGRAM_MAX]              = TOKEN_FLOAT,
-    [KEYWORD_JFIN_HISTOGRAM_FILENAME]         = TOKEN_DQSTRING,
+    [KEYWORD_MONOMER_TYPE] = TOKEN_STRING,
+    [KEYWORD_DJ] = TOKEN_FLOAT,
+    [KEYWORD_II] = TOKEN_OCURLY,
+    [KEYWORD_INITIAL_J] = TOKEN_FLOAT,
+    [KEYWORD_TORQUE_CACHE_LEN] = TOKEN_INTEGER,
+    [KEYWORD_TORQUE_LIMIT] = TOKEN_FLOAT,
+    [KEYWORD_NSWITCH_HISTOGRAM_BINS] = TOKEN_INTEGER,
+    [KEYWORD_NSWITCH_HISTOGRAM_MAX] = TOKEN_FLOAT,
+    [KEYWORD_NSWITCH_HISTOGRAM_FILENAME] = TOKEN_DQSTRING,
+    [KEYWORD_JINI_HISTOGRAM_BINS] = TOKEN_INTEGER,
+    [KEYWORD_JINI_HISTOGRAM_MAX] = TOKEN_FLOAT,
+    [KEYWORD_JINI_HISTOGRAM_FILENAME] = TOKEN_DQSTRING,
+    [KEYWORD_JFIN_HISTOGRAM_BINS] = TOKEN_INTEGER,
+    [KEYWORD_JFIN_HISTOGRAM_MAX] = TOKEN_FLOAT,
+    [KEYWORD_JFIN_HISTOGRAM_FILENAME] = TOKEN_DQSTRING,
     /* PROCESSING BLOCK */
-    [KEYWORD_SPECTRUM_FREQUENCY_MAX]          = TOKEN_FLOAT, 
+    [KEYWORD_SPECTRUM_FREQUENCY_MAX] = TOKEN_FLOAT,
 };
 
 typedef struct {
@@ -1384,8 +1414,12 @@ void get_and_expect_token(Lexer *l, Token_Type token) {
     expect_token(l, token);
 }
 
-void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) 
-{
+/**
+ * @brief Read the shared input block for the configured calculation mode.
+ *
+ * Store the mini-MD reservoir and trace settings for validation after parsing.
+ */
+void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
     Satellite_Temperatures st = {0};
     Temperatures temperatures = {0};
     CF_Filenames cf_filenames = {0};
@@ -1434,6 +1468,8 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params)
                     params->calculation_type = CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING;
                 } else if (strcasecmp(l->string_storage.items, "NMZ_FLUX") == 0) {
                     params->calculation_type = CALCULATION_NMZ_FLUX;
+                } else if (strcasecmp(l->string_storage.items, "ROTOR_BATH_DYNAMICS") == 0) {
+                    params->calculation_type = CALCULATION_ROTOR_BATH_DYNAMICS;
                 } else if (strcasecmp(l->string_storage.items, "PARTITION_FUNCTION") == 0) {
                     params->calculation_type = CALCULATION_PARTITION_FUNCTION;
                 } else if (strcasecmp(l->string_storage.items, "MANUAL") == 0) {
@@ -1478,7 +1514,28 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params)
             case KEYWORD_NMZ_LAG_STEP: params->nmz_lag_step = l->double_number; break;
             case KEYWORD_NMZ_ESCAPE_RADIUS: params->nmz_escape_radius = l->double_number; break;
             case KEYWORD_NMZ_TRIANGULAR: params->nmz_triangular = l->boolean_value; break;
+            case KEYWORD_COAR_MODE:
+                input_block->coar.mode = strdup(l->string_storage.items);
+                break;
+            case KEYWORD_COAR_SEED:
+                if (l->int_number <= 0 || (uint64_t)l->int_number > SIZE_MAX) {
+                    hawaii_fatal("COAR_SEED must be a positive representable integer");
+                }
+                input_block->coar.seed = l->int_number;
+                break;
+            case KEYWORD_COAR_ESCAPE_RADIUS:
+                input_block->coar.escape_radius = l->double_number;
+                break;
             case KEYWORD_PAIR_REDUCED_MASS:       input_block->reduced_mass = l->double_number; break;
+            case KEYWORD_MOLECULE_MASS:
+                input_block->molecule_mass = l->double_number;
+                break;
+            case KEYWORD_ATOM_MASS:
+                input_block->atom_mass = l->double_number;
+                break;
+            case KEYWORD_PRESSURE_BAR:
+                input_block->pressure_bar = l->double_number;
+                break;
             case KEYWORD_SO_POTENTIAL:            input_block->so_potential = strdup(l->string_storage.items); break;
             case KEYWORD_SO_DIPOLE: {
                  input_block->so_dipole_1 = strdup(l->string_storage.items); 
@@ -1539,10 +1596,19 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params)
                break;
             }
             case KEYWORD_NITERATIONS:             params->niterations = l->int_number; break;
-            case KEYWORD_TOTAL_TRAJECTORIES:      params->total_trajectories = l->int_number; break;
+            case KEYWORD_TOTAL_TRAJECTORIES:
+                if (l->int_number < 0 || (uint64_t)l->int_number > SIZE_MAX) {
+                    hawaii_fatal("TOTAL_TRAJECTORIES must be a nonnegative representable integer");
+                }
+                params->total_trajectories = l->int_number;
+                break;
             case KEYWORD_CVODE_TOLERANCE:         params->cvode_tolerance = l->double_number; break;
             case KEYWORD_SAMPLING_TIME:           params->sampling_time = l->double_number; break;
-            case KEYWORD_MAXTRAJECTORYLENGTH:     params->MaxTrajectoryLength = l->int_number; break;
+            case KEYWORD_MAXTRAJECTORYLENGTH:
+                if (l->int_number < 0 || (uint64_t)l->int_number > SIZE_MAX)
+                    hawaii_fatal("MAXTRAJECTORYLENGTH must be a nonnegative representable integer");
+                params->MaxTrajectoryLength = l->int_number;
+                break;
             case KEYWORD_SAMPLER_RMIN:            params->sampler_Rmin = l->double_number; break;
             case KEYWORD_SAMPLER_RMAX:            params->sampler_Rmax = l->double_number; break;
             case KEYWORD_PESMIN:                  params->pesmin = l->double_number; break;
@@ -1642,9 +1708,8 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params)
             exit(1);
         }
     }
-
 }
-            
+
 void parse_monomer_block(Lexer *l, Monomer *m) 
 {
     m->initial_j = -1.0;
@@ -1867,10 +1932,16 @@ void parse_processing_block(Lexer *l, Processing_Params *processing_params)
         default: UNREACHABLE("parse_processing_block");
         } 
     }
-} 
+}
 
-void parse_params(Lexer *l, CalcParams *calc_params, InputBlock *input_block, Monomer *m1, Monomer *m2, Processing_Params *processing_params)
-{
+/**
+ * @brief Read the input, monomer, and processing blocks before dispatch.
+ *
+ * Apply each mode's required fields. Mini-MD validates its linear rotor and
+ * atomic bath separately from the pair-state classification.
+ */
+void parse_params(Lexer *l, CalcParams *calc_params, InputBlock *input_block, Monomer *m1,
+                  Monomer *m2, Processing_Params *processing_params) {
     size_t monomer_blocks_count = 0;
     Monomer *m = m1;
 
@@ -1914,8 +1985,9 @@ void parse_params(Lexer *l, CalcParams *calc_params, InputBlock *input_block, Mo
     
     if (calc_params->calculation_type == CALCULATION_NONE) {
         PRINT0("ERROR: Required field missing: '%s'\n", KEYWORDS[KEYWORD_CALCULATION_TYPE]);
-        exit(1); 
+        exit(1);
     } else if ((calc_params->calculation_type != CALCULATION_PROCESSING) &&
+               (calc_params->calculation_type != CALCULATION_ROTOR_BATH_DYNAMICS) &&
                (calc_params->calculation_type != CALCULATION_PHASE_SPACE_M0) &&
                (calc_params->calculation_type != CALCULATION_PARTITION_FUNCTION)) {
         if (calc_params->ps == PAIR_STATE_NONE) {
@@ -1959,7 +2031,7 @@ void parse_params(Lexer *l, CalcParams *calc_params, InputBlock *input_block, Mo
         }
     }
 }
-   
+
 void stack_push(Processing_Stack *stack, Tagged_Stack_Item tagged_item) {
     da_append(stack, tagged_item);
 }
@@ -4282,17 +4354,25 @@ static DipoleModule *load_dipole(DipoleModules *modules, const char *filepath)
     return module;
 }
 
+/**
+ * @brief Load the dipole library or libraries declared by the driver input.
+ *
+ * The mini-MD trace uses one dipole callback for the reference rotor.
+ */
 static void load_dipoles(DipoleModules *modules, const InputBlock *input,
                          CalculationType calculation_type)
 {
     assert(modules->count == 0);
     DipoleModule *first = load_dipole(modules, input->so_dipole_1);
-    DipoleModule *second = input->so_dipole_2 != NULL
-        ? load_dipole(modules, input->so_dipole_2) : first;
+    DipoleModule *second =
+        input->so_dipole_2 != NULL ? load_dipole(modules, input->so_dipole_2) : first;
     if ((calculation_type == CALCULATION_PR_MU ||
          calculation_type == CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING ||
-         calculation_type == CALCULATION_NMZ_FLUX) && first != second) {
-        hawaii_fatal("%s requires one dipole library (SO_DIPOLE)", CALCULATION_TYPES[calculation_type]);
+         calculation_type == CALCULATION_NMZ_FLUX ||
+         calculation_type == CALCULATION_ROTOR_BATH_DYNAMICS) &&
+        first != second) {
+        hawaii_fatal("%s requires one dipole library (SO_DIPOLE)",
+                     CALCULATION_TYPES[calculation_type]);
     }
     dipole_1 = first->evaluate;
     dipole_2 = second->evaluate;
@@ -4357,6 +4437,40 @@ void setup_pes(InputBlock *input_block)
     PRINT0("Successfully loaded\n");
     PRINT0("*****************************************************\n");
     PRINT0("\n\n");
+}
+
+/**
+ * @brief Fingerprint the library that supplied a loaded model callback.
+ *
+ * The loader-resolved path identifies the actual library used by the driver.
+ * The borrowed path is valid while the driver retains the loaded model.
+ */
+static void identify_loaded_library(const void *callback, DriverFileIdentity *file) {
+    if (!callback) {
+        *file = (DriverFileIdentity){0};
+        return;
+    }
+
+    Dl_info library;
+    if (!dladdr(callback, &library) || !library.dli_fname) {
+        hawaii_fatal("Cannot identify the library for a loaded model callback");
+    }
+    file->path = library.dli_fname;
+    compute_file_sha256(file->path, file->sha256);
+}
+
+/**
+ * @brief Collect the metadata for a rotor-bath run after loading its model callbacks.
+ *
+ * Library paths remain valid while the driver retains the loaded libraries.
+ */
+static DriverRunIdentity collect_driver_run_identity(const char *configuration) {
+    DriverRunIdentity identity = {.git_commit = GIT_COMMIT, .configuration.path = configuration};
+    compute_file_sha256("/proc/self/exe", identity.executable_sha256);
+    compute_file_sha256(configuration, identity.configuration.sha256);
+    identify_loaded_library((const void *)pes, &identity.potential);
+    identify_loaded_library((const void *)dipole_1, &identity.dipole);
+    return identity;
 }
 
 void usage()
@@ -4550,8 +4664,67 @@ static uint64_t nmz_file_hash(const char *path) {
     int ch;while((ch=fgetc(f))!=EOF){h^=(unsigned char)ch;h*=UINT64_C(1099511628211);}fclose(f);return h;
 }
 
-int main(int argc, char* argv[]) 
-{
+/**
+ * @brief Validate the rotor-bath input and prepare the requantized history.
+ */
+static void configure_rotor_bath_dynamics(InputBlock *input, CalcParams *params,
+                                          const Monomer *molecule, const Monomer *atom) {
+    if (input->coar.mode) {
+        hawaii_fatal("COAR_MODE is unsupported for ROTOR_BATH_DYNAMICS");
+    }
+    if (params->total_trajectories != 1 || _wsize != 1) {
+        hawaii_fatal("A laboratory trace requires one trajectory and one MPI rank");
+    }
+
+    if (!(input->molecule_mass > 0.) || !isfinite(input->molecule_mass) ||
+        !(input->atom_mass > 0.) || !isfinite(input->atom_mass) || !(input->pressure_bar >= 0.) ||
+        !isfinite(input->pressure_bar) || !(input->Temperature > 0.) ||
+        !isfinite(input->Temperature)) {
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires positive MOLECULE_MASS, ATOM_MASS, TEMPERATURE "
+                     "and nonnegative PRESSURE_BAR");
+    }
+    if (molecule->t != LINEAR_MOLECULE_REQ_INTEGER || atom->t != ATOM) {
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires LINEAR_MOLECULE_REQ_INTEGER and ATOM");
+    }
+    if (!(molecule->II[0] > 0.) || !isfinite(molecule->II[0]) ||
+        molecule->II[0] != molecule->II[1] || !isfinite(molecule->DJ) ||
+        !(molecule->initial_j >= 1.) || molecule->initial_j > INT_MAX ||
+        molecule->initial_j != floor(molecule->initial_j) || molecule->torque_cache_len == 0 ||
+        !(molecule->torque_limit > 0.) || !isfinite(molecule->torque_limit)) {
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires positive II, finite DJ, "
+                     "integer INITIAL_J >= 1 and valid torque settings");
+    }
+    params->rotor_bath_escape_radius =
+        isnan(input->coar.escape_radius) ? params->nmz_escape_radius : input->coar.escape_radius;
+    if (!(params->R0 > 0.) || !isfinite(params->R0) ||
+        !(params->rotor_bath_escape_radius >= params->R0) ||
+        !isfinite(params->rotor_bath_escape_radius) || !(params->sampling_time > 0.) ||
+        !isfinite(params->sampling_time) || !(params->cvode_tolerance > 0.) ||
+        !isfinite(params->cvode_tolerance)) {
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires R0, an escape radius >= R0, SAMPLING_TIME "
+                     "and CVODE_TOLERANCE");
+    }
+    if (params->MaxTrajectoryLength < 2)
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires MAXTRAJECTORYLENGTH >= 2");
+    if (!isfinite((params->MaxTrajectoryLength - 1) * params->sampling_time))
+        hawaii_fatal("MAXTRAJECTORYLENGTH and SAMPLING_TIME must define a finite history duration");
+
+    double smaller = fmin(input->molecule_mass, input->atom_mass);
+    const double mu = smaller / (1. + smaller / fmax(input->molecule_mass, input->atom_mass));
+    if (input->reduced_mass == 0.)
+        input->reduced_mass = mu;
+    else if (!isfinite(input->reduced_mass) ||
+             fabs(input->reduced_mass - mu) > 8 * DBL_EPSILON * mu)
+        hawaii_fatal("PAIR_REDUCED_MASS disagrees with MOLECULE_MASS and ATOM_MASS");
+
+    params->rotor_bath_temperature = input->Temperature;
+    params->rotor_bath_pressure_bar = input->pressure_bar;
+    params->rotor_bath_molecule_mass = input->molecule_mass;
+    params->rotor_bath_atom_mass = input->atom_mass;
+    params->rotor_bath_rigid_inertia = molecule->II[0];
+}
+
+int main(int argc, char *argv[]) {
     MPI_Init(&argc, &argv);
     
     INIT_WRANK;
@@ -4589,7 +4762,7 @@ int main(int argc, char* argv[])
 
     Lexer l = lexer_new(filename, file_contents.items, file_contents.items + file_contents.count);
 
-    InputBlock input_block = {0}; 
+    InputBlock input_block = {.pressure_bar = NAN, .coar.escape_radius = NAN};
     Monomer monomer1  = {0};
     Monomer monomer2  = {0};
     CalcParams calc_params = {0};
@@ -4597,8 +4770,20 @@ int main(int argc, char* argv[])
     Processing_Params processing_params = {0};
     parse_params(&l, &calc_params, &input_block, &monomer1, &monomer2, &processing_params);
     validate_envelope_config(&input_block, &calc_params);
-    
-    
+    const CalculationType type = calc_params.calculation_type;
+    if (type == CALCULATION_ROTOR_BATH_DYNAMICS) {
+        if (!calc_params.total_trajectories || !calc_params.cf_filename ||
+            !*calc_params.cf_filename) {
+            hawaii_fatal(
+                "ROTOR_BATH_DYNAMICS requires positive TOTAL_TRAJECTORIES and CF_FILENAME");
+        }
+        if (!input_block.so_potential || !*input_block.so_potential || !input_block.so_dipole_1 ||
+            !*input_block.so_dipole_1) {
+            hawaii_fatal("ROTOR_BATH_DYNAMICS requires SO_POTENTIAL and SO_DIPOLE");
+        }
+        configure_rotor_bath_dynamics(&input_block, &calc_params, &monomer1, &monomer2);
+    }
+
     if (*debug) {
         PRINT0("--------------------------------------------------\n");
         PRINT0("---------- PARSED PARAMETERS ---------------------\n");
@@ -4806,6 +4991,21 @@ int main(int argc, char* argv[])
                 dlclose(envelope.handle);
             }
             UNUSED(sf);
+            break;
+        }
+        case CALCULATION_ROTOR_BATH_DYNAMICS: {
+            initialize_dipoles(&dipoles, &input_block, type);
+            setup_pes(&input_block);
+            const uint64_t seed = resolve_random_seed(input_block.coar.seed);
+            MoleculeSystem system = init_ms_from_monomers_with_resolved_seed(
+                input_block.reduced_mass, &monomer1, &monomer2, (size_t)seed);
+            const DriverRunIdentity identity = collect_driver_run_identity(filename);
+            const int status = run_rotor_bath_dynamics(&system, &calc_params, &identity);
+            free_ms(&system);
+            if (status) {
+                return_defer(1);
+            }
+            INFO("%s output written to %s\n", CALCULATION_TYPES[type], calc_params.cf_filename);
             break;
         }
         case CALCULATION_NMZ_FLUX:
@@ -5055,7 +5255,7 @@ defer:
     sb_free(&file_contents);
     MPI_Finalize();
 
-    return result; 
+    return result;
 }
 
 /*

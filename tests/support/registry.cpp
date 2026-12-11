@@ -6,6 +6,10 @@ using namespace regression;
 extern "C" {
 int test_nmz_controls(int, char **);
 int test_nmz_driver(int, char **);
+int test_linear_atoms(int, char **);
+int test_linear_atoms_static(int, char **);
+int test_rotor_distortion(int, char **);
+int test_linear_atoms_driver(int, char **);
 int test_envelopes(int, char **);
 int test_dipoles(int, char **);
 int test_checkpoints(int, char **);
@@ -35,6 +39,10 @@ struct Test {
 const Test tests[] = {
     {"nmz-controls", test_nmz_controls},
     {"nmz-driver", test_nmz_driver},
+    {"linear-atoms", test_linear_atoms},
+    {"linear-atoms-static", test_linear_atoms_static},
+    {"rotor-distortion", test_rotor_distortion},
+    {"linear-atoms-driver", test_linear_atoms_driver},
     {"translational-envelopes", test_envelopes},
     {"dipole-lifecycle", test_dipoles},
     {"correlation-checkpoints", test_checkpoints},

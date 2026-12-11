@@ -34,6 +34,50 @@ including rank zero, samples in NMZ mode. Integer remainders are distributed
 exactly across blocks and ranks. `HAWAII_SEED` uses the existing rank-offset
 convention; different layouts need statistical, not bitwise, comparison.
 
+## Cartesian dipole autocorrelation in the rotor bath
+
+`ROTOR_BATH_DYNAMICS` simulates a requantized linear rotor
+(`LINEAR_MOLECULE_REQ_INTEGER`) and a variable set of active atoms (`ATOM`).
+Several atoms can interact with the rotor at the same time. Each invocation
+integrates one continuous history on one MPI rank with `TOTAL_TRAJECTORIES = 1`.
+The run starts with zero active atoms and the specified `INITIAL_J`.
+
+The input specifies the two masses, `TEMPERATURE`, `PRESSURE_BAR`, the entry
+radius `R0`, a potential, and a single permanent-dipole library. The escape
+radius comes from `COAR_ESCAPE_RADIUS` or `NMZ_ESCAPE_RADIUS`. The gas density
+follows the ideal gas law. The arrival rate and the incoming atom's velocity
+are conditional on the rotor's instantaneous velocity relative to the gas.
+An optional positive `COAR_SEED` overrides `HAWAII_SEED` for this run.
+
+At temperature `T`, `f_Ar` is the Maxwell density for the atom mass. The rate
+is `n * pi * R0^2 * E[|v - V|]` with `v ~ f_Ar` and rotor velocity `V`. The
+relative velocity `u` at an entrance has density proportional to
+`|u| * f_Ar(u + V)`. The driver samples the impact disk uniformly in area,
+then constructs the pair canonical momentum `mu * u`. The trajectory tracks
+the gas-frame centre-of-mass velocity as atoms enter and leave.
+
+`CF_FILENAME` names the binary trace, such as `stationary.bin`. The driver
+writes one record at every time grid point, from zero to
+`(MAXTRAJECTORYLENGTH - 1) * SAMPLING_TIME`. The interval between records is
+`SAMPLING_TIME` in atomic units. Each record contains nine native binary64
+values in this order.
+
+```text
+|J|, N_active, N_inside_R0, mu_x, 0, mu_y, 0, mu_z, 0
+```
+
+The dipole components are in the laboratory frame in atomic units. The
+accompanying `.json` file records the sampling and reservoir settings,
+energy balance and provenance. See the
+[297 K example](../example_configs/rotor-bath-coar-297K-trace.conf).
+
+For post-processing, sum
+`mu(t) · mu(t + lag)` over a common set of time origins for all lags in each
+history. Normalize by the corresponding sum at zero lag. Independent
+history groups can be combined in proportion to their counts of valid time
+origins. The positive-frequency spectrum comes from this correlation, with
+each line's half-width measured above its local spectral background.
+
 ## Configuration
 
 Use the usual CO–Ar mass, `LINEAR_MOLECULE_REQ_INTEGER` + `ATOM`, permanent CO

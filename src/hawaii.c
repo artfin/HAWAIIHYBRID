@@ -18,6 +18,7 @@
 #include "hawaii.h"
 #include <limits.h>
 #include <stdint.h>
+#include <sys/time.h>
 
 #define ARENA_IMPLEMENTATION
 #include "arena.h"
@@ -47,7 +48,7 @@ const char *PAIR_STATES[PAIR_STATE_COUNT] = {
 };
 static_assert(PAIR_STATE_COUNT == 4, "");
 
-const char* CALCULATION_TYPES[CALCULATION_TYPES_COUNT] = {
+const char *CALCULATION_TYPES[CALCULATION_TYPES_COUNT] = {
     "NONE",
     "PR_MU",
     "CORRELATION_SINGLE",
@@ -58,8 +59,9 @@ const char* CALCULATION_TYPES[CALCULATION_TYPES_COUNT] = {
     "PR_MU_TRANSITION_FREQUENCY_SAMPLING",
     "PARTITION_FUNCTION",
     "NMZ_FLUX",
+    "ROTOR_BATH_DYNAMICS",
 };
-static_assert(CALCULATION_TYPES_COUNT == 10, "");
+static_assert(CALCULATION_TYPES_COUNT == 11, "");
 
 static_assert(MONOMER_COUNT == 6, "");
 MonomerType MONOMER_TYPES[MONOMER_COUNT] = {
@@ -74,8 +76,10 @@ MonomerType MONOMER_TYPES[MONOMER_COUNT] = {
 void hawaii_fatal(const char *format, ...)
 {
     int rank = _wrank;
+
 #ifdef USE_MPI
     int initialized = 0, finalized = 0;
+
     MPI_Initialized(&initialized);
     if (initialized) {
         MPI_Finalized(&finalized);
@@ -83,67 +87,126 @@ void hawaii_fatal(const char *format, ...)
     }
 #endif
     va_list args;
+
     fprintf(stderr, "ERROR [%d]: ", rank);
+
     va_start(args, format);
     vfprintf(stderr, format, args);
     va_end(args);
+
     fputc('\n', stderr);
     fflush(stderr);
+
     if (_logfile != NULL && _logfile != stderr) {
         fprintf(_logfile, "ERROR [%d]: ", rank);
+
         va_start(args, format);
         vfprintf(_logfile, format, args);
         va_end(args);
+
         fputc('\n', _logfile);
         fflush(_logfile);
     }
+
 #ifdef USE_MPI
     if (initialized && !finalized) MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
 #endif
     exit(EXIT_FAILURE);
 }
 
-static size_t initialize_random_seed(size_t seed)
-/* An explicit nonzero argument takes precedence over the environment. */
-{
-    if (seed == 0) {
-        const char *value = getenv("HAWAII_SEED");
-        if (value == NULL) {
-            seed = mt_goodseed();
-        } else {
-            if (*value == '\0') hawaii_fatal("HAWAII_SEED must contain an unsigned decimal integer");
-            for (const char *p = value; *p; ++p) {
-                if (*p < '0' || *p > '9') {
-                    hawaii_fatal("HAWAII_SEED must contain an unsigned decimal integer");
-                }
-            }
-            errno = 0;
-            char *end = NULL;
-            unsigned long long base = strtoull(value, &end, 10);
-            if (errno == ERANGE || *end != '\0' || base > SIZE_MAX) {
-                hawaii_fatal("HAWAII_SEED is outside the supported integer range");
-            }
-            if (_wrank < 0 || (size_t)_wrank > (SIZE_MAX - (size_t)base) / 104729u) {
-                hawaii_fatal("HAWAII_SEED plus the MPI rank offset overflows");
-            }
-            seed = (size_t)base + 104729u * (size_t)_wrank;
+/**
+ * @brief Read a seed for calculations without an explicit or environment seed.
+ *
+ * Read the same system entropy source used by mtwist's automatic seeder.
+ * Use the microsecond clock if the device is unavailable. The selected value
+ * is passed to the common molecular-system RNG setup.
+ */
+static uint32_t automatic_random_seed(void) {
+    uint32_t seed;
+    FILE *entropy = fopen("/dev/random", "rb");
+    if (entropy != NULL) {
+        setbuf(entropy, NULL);
+        const bool read_seed = fread(&seed, sizeof(seed), 1, entropy) == 1;
+        fclose(entropy);
+        if (read_seed) {
+            return seed;
         }
     }
-    /* mt_seed32 maps zero to its fixed default seed, so HAWAII_SEED=0 is
-     * deterministic too; only an absent environment value requests entropy. */
-    mt_seed32(seed);
-    return seed;
+
+    struct timeval now;
+    if (gettimeofday(&now, NULL) != 0) {
+        hawaii_fatal("Cannot obtain an automatic random seed");
+    }
+    return (uint32_t)((uint64_t)now.tv_sec * UINT64_C(1000000) + (uint64_t)now.tv_usec);
 }
 
-MoleculeSystem init_ms_from_monomers(double mu, Monomer *m1, Monomer *m2, size_t seed)
 /**
- * @brief Function @ref init_ms_from_monomers prepares the @ref MoleculeSystem based on the provided @ref Monomer structs, sets up memory buffers
- * and initializes random number generator.
+ * @brief Select a seed for molecular-system setup before initializing mtwist.
+ *
+ * A nonzero request takes precedence. For a zero request, use HAWAII_SEED
+ * plus the current MPI rank offset when set, or use system entropy.
+ * The driver can share the resulting value before any process seeds its stream.
+ * @param[in] seed Requested seed, or zero to select one using the run environment.
+ * @return The resolved seed, including zero for mtwist's deterministic default.
  */
+size_t resolve_random_seed(size_t seed) {
+    if (seed != 0) {
+        return seed;
+    }
+
+    const char *value = getenv("HAWAII_SEED");
+    if (value == NULL) {
+        return automatic_random_seed();
+    }
+    if (*value == '\0') {
+        hawaii_fatal("HAWAII_SEED must contain an unsigned decimal integer");
+    }
+    for (const char *p = value; *p; ++p) {
+        if (*p < '0' || *p > '9') {
+            hawaii_fatal("HAWAII_SEED must contain an unsigned decimal integer");
+        }
+    }
+
+    errno = 0;
+    char *end = NULL;
+    const unsigned long long base = strtoull(value, &end, 10);
+    if (errno == ERANGE || *end != '\0' || base > SIZE_MAX) {
+        hawaii_fatal("HAWAII_SEED is outside the supported integer range");
+    }
+    if (_wrank < 0 || (size_t)_wrank > (SIZE_MAX - (size_t)base) / 104729u) {
+        hawaii_fatal("HAWAII_SEED plus the MPI rank offset overflows");
+    }
+    return (size_t)base + 104729u * (size_t)_wrank;
+}
+
+/**
+ * @brief Set up a native pair using the local run's seed selection policy.
+ *
+ * The driver and direct callers use this entry point for a local stream.
+ * A nonzero seed is explicit. Zero selects the environment or an automatic
+ * seed through @ref resolve_random_seed.
+ */
+MoleculeSystem init_ms_from_monomers(double mu, Monomer *m1, Monomer *m2, size_t seed)
 {
     INIT_WRANK;
-    
+    return init_ms_from_monomers_with_resolved_seed(mu, m1, m2, resolve_random_seed(seed));
+}
+
+/**
+ * @brief Initialize a native pair and its process's RNG from a resolved seed.
+ *
+ * The driver uses this when it must coordinate a seed between MPI ranks.
+ * The caller supplies the final seed and has initialized the process rank.
+ * @param[in] mu Pair reduced mass in atomic units.
+ * @param[in] m1 Reference monomer settings.
+ * @param[in] m2 Partner monomer settings.
+ * @param[in] seed Final seed. Zero selects the deterministic mtwist default.
+ * @return Molecular system owning its integration buffers.
+ */
+MoleculeSystem init_ms_from_monomers_with_resolved_seed(double mu, Monomer *m1, Monomer *m2,
+                                                        size_t seed) {
     MoleculeSystem ms = {0};
+    ms.monomer_count = 2;
     ms.mu = mu;
     if (ms.mu <= 0) {
         PRINT0("ERROR: invalid reduced mass (%.5e) -- must be positive  \n", ms.mu);
@@ -225,7 +288,8 @@ MoleculeSystem init_ms_from_monomers(double mu, Monomer *m1, Monomer *m2, size_t
     
     memset(ms.intermolecular_qp, 0.0, 6 * sizeof(double));
 
-    ms.seed = initialize_random_seed(seed);
+    ms.seed = seed;
+    mt_seed32((uint32_t)seed);
 
     PRINT0("Length of Q vector:  3 + %d + %d = %zu\n", (ms.m1.t % MODULO_BASE)/2, (ms.m2.t % MODULO_BASE)/2, ms.Q_SIZE); 
     PRINT0("Length of QP vector: 6 + %d + %d = %zu\n", (ms.m1.t % MODULO_BASE), (ms.m2.t % MODULO_BASE), ms.QP_SIZE);
@@ -235,161 +299,53 @@ MoleculeSystem init_ms_from_monomers(double mu, Monomer *m1, Monomer *m2, size_t
     return ms;
 }
 
-MoleculeSystem init_ms(double mu, MonomerType t1, MonomerType t2, double *II1, double *II2, size_t seed) 
 /**
- * @brief Function @ref init_ms prepares the @ref MoleculeSystem based on the specified monomer types, sets up memory buffers
- * and initializes random number generator.
+ * @brief Convert the type and principal moments accepted by @ref init_ms to monomer settings.
  *
- * @param mu: Reduced mass of the molecule pair
- * @param t1: Type of the first monomer
- * @param t2: Type of the second monomer
- * @param I1: Inertia tensor values for the first monomer. If the monomer is MonomerType::ATOM, no values will be read from the pointer,
- *            so `NULL` can be passed. Two and three values are expected for linear molecule (@ref MonomerType::LINEAR_MOLECULE, 
- *            @ref MonomerType::LINEAR_MOLECULE_REQ_INTEGER and @ref MonomerType::LINEAR_MOLECULE_REQ_HALFINTEGER) and rotor 
- *            (@ref MonomerType::ROTOR and @ref MonomerType::ROTOR_REQUANTIZED_ROTATION).
- * @param I2: Inertia tensor values for the second monomer.
- * @param seed: A nonzero seed overrides HAWAII_SEED. With zero, use HAWAII_SEED plus the MPI rank offset when set,
- *              otherwise generate a seed for the Mersenne Twister.
+ * Pair examples can supply two equal moments for a linear molecule or three
+ * moments for a rotor. Atoms have no internal moments.
  */
-{
-    INIT_WRANK;
-
-    MoleculeSystem ms = {0};
-    ms.mu = mu;
-    if (ms.mu <= 0) {
-        PRINT0("ERROR: invalid reduced mass (%.5e) -- must be positive  \n", ms.mu);
-        exit(1);
-    }
-
-    {
-        ms.m1.index = 1;
-        ms.m1.t = t1;
-
-        switch (t1) {
-            case ATOM: break;
-            case LINEAR_MOLECULE_REQ_HALFINTEGER:
-            case LINEAR_MOLECULE_REQ_INTEGER:
-            case LINEAR_MOLECULE: {
-              assert(II1[0] == II1[1]);
-              memcpy(ms.m1.II, II1, 2*sizeof(double));
-              break;
-            }
-            case ROTOR: {
-              memcpy(ms.m1.II, II1, 3*sizeof(double));
-              break;
-            } 
-            case ROTOR_REQUANTIZED_ROTATION: {
-              TODO("init_ms");
-            }
-        } 
-        
-        ms.m1.qp   = malloc((t1%MODULO_BASE)   * sizeof(double));
-        ms.m1.dVdq = malloc((t1%MODULO_BASE)/2 * sizeof(double));
-
-        if ((ms.m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms.m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
-            assert(ms.m1.torque_cache_len > 0);
-            ms.m1.torque_cache = (double*) malloc(ms.m1.torque_cache_len * sizeof(double));
-            memset(ms.m1.torque_cache, 0, ms.m1.torque_cache_len * sizeof(double));
-        }
-    }
-
-    {
-        ms.m2.index = 2;
-        ms.m2.t = t2;
-
-        switch (t2) {
-            case ATOM: break;
-            case LINEAR_MOLECULE_REQ_HALFINTEGER:
-            case LINEAR_MOLECULE_REQ_INTEGER:
-            case LINEAR_MOLECULE: {
-              assert(II2[0] == II2[1]);
-              memcpy(ms.m2.II, II2, 2*sizeof(double));
-              break;
-            }
-            case ROTOR: {
-              memcpy(ms.m2.II, II2, 3*sizeof(double));
-              break;
-            } 
-            case ROTOR_REQUANTIZED_ROTATION: {
-              TODO("init_ms");
-            }
-        }
-
-        ms.m2.qp   = malloc((t2%MODULO_BASE)   * sizeof(double));
-        ms.m2.dVdq = malloc((t2%MODULO_BASE)/2 * sizeof(double));
-    }
-
-    ms.QP_SIZE = (t1%MODULO_BASE) + (t2%MODULO_BASE) + 6;
-    ms.Q_SIZE  = ms.QP_SIZE / 2;
-
-    ms.dVdq = malloc(ms.Q_SIZE * sizeof(double));
-    ms.intermediate_q = malloc(ms.Q_SIZE * sizeof(double));
-    
-    memset(ms.intermolecular_qp, 0.0, 6 * sizeof(double));
-
-    ms.seed = initialize_random_seed(seed);
-
-    time(&ms.init_rawtime);
-    struct tm *init_timeinfo;
-    init_timeinfo = localtime(&ms.init_rawtime);
-     
-    PRINT0("-------------------------------------------------------------------\n");
-    PRINT0("CURRENT TIME: %04d-%02d-%02d %02d:%02d:%02d\n\n",  
-           init_timeinfo->tm_year + 1900, init_timeinfo->tm_mon + 1, init_timeinfo->tm_mday,
-           init_timeinfo->tm_hour,        init_timeinfo->tm_min,     init_timeinfo->tm_sec);
-    
-    PRINT0("WORLD SIZE: %d\n\n", _wsize);
-
-    PRINT0("    INITIALIZING MOLECULE SYSTEM %s-%s\n", display_monomer_type(t1), display_monomer_type(t2));
-    PRINT0("Reduced mass of the molecule system: %.6e\n", mu);
-
-    PRINT0("1st monomer inertia tensor [%s]: ", display_monomer_type(t1));
-    switch (t1) {
-        case ATOM: {
-            PRINT0("\n"); break;
-        }
-        case LINEAR_MOLECULE_REQ_HALFINTEGER:
-        case LINEAR_MOLECULE_REQ_INTEGER:
-        case LINEAR_MOLECULE: {
-            PRINT0("%.3e %.3e\n", ms.m1.II[0], ms.m1.II[1]); 
+static Monomer monomer_from_type_and_inertia(MonomerType type, const double *inertia) {
+    Monomer monomer = {.t = type};
+    switch (type) {
+        case ATOM:
             break;
-        }
+        case LINEAR_MOLECULE:
+        case LINEAR_MOLECULE_REQ_INTEGER:
+        case LINEAR_MOLECULE_REQ_HALFINTEGER:
+            assert(inertia[0] == inertia[1]);
+            memcpy(monomer.II, inertia, 2 * sizeof(*inertia));
+            break;
+        case ROTOR:
+            memcpy(monomer.II, inertia, sizeof(monomer.II));
+            break;
         case ROTOR_REQUANTIZED_ROTATION:
-        case ROTOR: {
-            PRINT0("%.3e %.3e %.3e\n", ms.m1.II[0], ms.m1.II[1], ms.m1.II[2]); 
-            break;
-        }
-
+            TODO("init_ms");
     }
-    
-    PRINT0("2nd monomer inertia tensor [%s]: ", display_monomer_type(t2));
-    switch (t2) {
-        case ATOM: {
-            PRINT0("\n"); 
-            break;
-        }
-        case LINEAR_MOLECULE_REQ_HALFINTEGER:
-        case LINEAR_MOLECULE_REQ_INTEGER:
-        case LINEAR_MOLECULE: {
-            PRINT0("%.3e %.3e\n", ms.m2.II[0], ms.m2.II[1]); 
-            break;
-        }
-        case ROTOR: {
-            PRINT0("%.3e %.3e %.3e\n", ms.m2.II[0], ms.m2.II[1], ms.m2.II[2]); 
-            break;
-        }
-        case ROTOR_REQUANTIZED_ROTATION: {
-            PRINT0("%.3e %.3e %.3e\n", ms.m2.II[0], ms.m2.II[1], ms.m2.II[2]); 
-            break;
-        }
-    }
+    return monomer;
+}
 
-    PRINT0("Length of Q vector:  3 + %d + %d = %zu\n", (t1 % MODULO_BASE)/2, (t2 % MODULO_BASE)/2, ms.Q_SIZE); 
-    PRINT0("Length of QP vector: 6 + %d + %d = %zu\n", (t1 % MODULO_BASE), (t2 % MODULO_BASE), ms.QP_SIZE);
-    PRINT0("Generator seed is set to %zu\n", ms.seed);
-    PRINT0("-------------------------------------------------------------------\n");
-
-    return ms;
+/**
+ * @brief Initialize a native pair from monomer types and moments of inertia.
+ *
+ * This entry point supports pair examples that provide the types and moments
+ * directly. Use @ref init_ms_from_monomers for calculations whose monomers
+ * need further settings such as a torque cache.
+ * @param[in] mu Pair reduced mass in atomic units.
+ * @param[in] t1 Type of the reference monomer.
+ * @param[in] t2 Type of the partner monomer.
+ * @param[in] II1 Reference principal moments in atomic units. Use two for a
+ *                linear molecule and three for a rotor. An atom accepts NULL.
+ * @param[in] II2 Partner principal moments under the same convention.
+ * @param[in] seed Nonzero explicit seed, or zero to select the seed via
+ *                 @ref resolve_random_seed.
+ * @return Molecular system owning its integration buffers.
+ */
+MoleculeSystem init_ms(double mu, MonomerType t1, MonomerType t2, double *II1, double *II2,
+                       size_t seed) {
+    Monomer m1 = monomer_from_type_and_inertia(t1, II1);
+    Monomer m2 = monomer_from_type_and_inertia(t2, II2);
+    return init_ms_from_monomers(mu, &m1, &m2, seed);
 }
 
 void free_stored_histogram(StoredHistogram *sh) 
@@ -398,32 +354,24 @@ void free_stored_histogram(StoredHistogram *sh)
     if ((sh->fp != stdout) && (sh->fp != NULL)) fclose(sh->fp);
 }
 
-void free_ms(MoleculeSystem *ms) 
-{
-    free(ms->m1.qp); 
-    free(ms->m2.qp);
-    free(ms->m1.dVdq);
-    free(ms->m2.dVdq);
+void free_monomer(Monomer *monomer) {
+    free(monomer->qp);
+    free(monomer->dVdq);
+    free_stored_histogram(&monomer->nswitch_histogram);
+    if (monomer->jini_histogram) gsl_histogram_free(monomer->jini_histogram);
+    if (monomer->jfin_histogram) gsl_histogram_free(monomer->jfin_histogram);
+    free(monomer->jini_histogram_filename);
+    free(monomer->jfin_histogram_filename);
+    free(monomer->torque_cache);
+    *monomer = (Monomer){0};
+}
 
-    free_stored_histogram(&ms->m1.nswitch_histogram); 
-    free_stored_histogram(&ms->m2.nswitch_histogram); 
-
-    if (ms->m1.jini_histogram != NULL)    gsl_histogram_free(ms->m1.jini_histogram);
-    if (ms->m1.jfin_histogram != NULL)    gsl_histogram_free(ms->m1.jfin_histogram);
-
-    if (ms->m2.jini_histogram != NULL)    gsl_histogram_free(ms->m2.jini_histogram);
-    if (ms->m2.jfin_histogram != NULL)    gsl_histogram_free(ms->m2.jfin_histogram);
-
-	
-    if (ms->m1.jini_histogram_filename != NULL) free(ms->m1.jini_histogram_filename);
-    if (ms->m2.jini_histogram_filename != NULL) free(ms->m2.jini_histogram_filename);
-
-    if (ms->m1.jfin_histogram_filename != NULL) free(ms->m1.jfin_histogram_filename);
-    if (ms->m2.jfin_histogram_filename != NULL) free(ms->m2.jfin_histogram_filename);
-    
-    if (ms->m1.torque_cache != NULL) free(ms->m1.torque_cache);
-    if (ms->m2.torque_cache != NULL) free(ms->m2.torque_cache);
-
+void free_ms(MoleculeSystem *ms) {
+    free_monomer(&ms->m1);
+    free_monomer(&ms->m2);
+    for (size_t i = 2; i < ms->monomer_count; ++i)
+        free_monomer(&ms->extra[i - 2].monomer);
+    free(ms->extra);
     free(ms->intermediate_q);
     free(ms->dVdq);
 }
@@ -446,7 +394,34 @@ const char* display_monomer_type(MonomerType t) {
 //    for (size_t k = 0; k < QP_SIZE; k += 2) {
 //        qp[k + 1] = q[k / 2];
 //    }
-//} 
+//}
+
+/**
+ * @brief Compute the effective moment of inertia for a distorted linear rotor.
+ *
+ * PR_MU, PR_MU_TRANSITION_FREQUENCY_SAMPLING, NMZ_FLUX, and rotor-bath
+ * calculations use this correction. For the free-rotor R branch with
+ * \f$\kappa = J_{\mathrm{lower}} + 1\f$, the line
+ * wavenumber is \f$2\kappa B_{\mathrm{eff}}\f$, where
+ * \f$B_{\mathrm{eff}} = B - 2D\kappa^2\f$ and \f$B\f$ is the rigid-rotor
+ * constant in inverse centimetres.
+ *
+ * @param[in] inertia Positive rigid-rotor moment of inertia in atomic units.
+ * @param[in] distortion Centrifugal distortion constant \f$D\f$ in inverse centimetres.
+ * @param[in] kappa Angular-momentum argument in units of \f$\hbar\f$ with
+ *                  the shift required by the caller's convention.
+ * @return \f$I_{\mathrm{eff}} = I B / B_{\mathrm{eff}}\f$ in atomic units.
+ *         Returns the input inertia at zero distortion.
+ * @note With nonzero distortion, a nonpositive or NaN correction factor
+ *       \f$B_{\mathrm{eff}}/B\f$ triggers @ref hawaii_fatal.
+ */
+double rotor_effective_inertia(double inertia, double distortion, double kappa) {
+    if (distortion == 0.) return inertia;
+    const double b = Planck / (8. * M_PI * M_PI * inertia * AMU * ALU * ALU) / LightSpeed_cm;
+    const double factor = 1. - 2. * distortion * kappa * kappa / b;
+    if (!(factor > 0.)) hawaii_fatal("Nonpositive rotor carrier");
+    return inertia / factor;
+}
 
 double find_closest_integer(double j) 
 /** 
@@ -548,6 +523,134 @@ void j_orbital(MoleculeSystem *ms, double j[3])
     j[2] =  pPhi;
 }
 
+/**
+ * @brief Measure the reference rotor's angular momentum in mini-MD.
+ *
+ * Mini-MD and CO-Ar pair calculations use the magnitude in units of hbar
+ * for rotor projection and dipole readout.
+ */
+double rotor_j(MoleculeSystem *ms) {
+    double l[3];
+    j_monomer(&ms->m1, l);
+    return hypot(hypot(l[0], l[1]), l[2]);
+}
+
+/**
+ * @brief Advance a free linear rotor about its fixed laboratory angular momentum.
+ *
+ * Used for empty baths and for the phase before the first thermal-average
+ * entrance. The elapsed time is signed and is given in atomic units.
+ */
+void rotate_free_linear_rotor(Monomer *rotor, double elapsed) {
+    if (elapsed == 0.) {
+        return;
+    }
+
+    double l[3];
+    j_monomer(rotor, l);
+    const OrbitalVector axis = {l[0], l[1], l[2]};
+    const double magnitude = vector3_norm(axis);
+    if (magnitude < 1e-12) {
+        return;
+    }
+
+    const OrbitalVector direction = vector3_radial_unit(rotor->qp[IPHI], rotor->qp[ITHETA]);
+    const OrbitalVector tangent = vector3_cross(axis, direction);
+    const double phase = magnitude * elapsed / rotor->II[0];
+    const OrbitalVector next = vector3_add(vector3_scale(cos(phase), direction),
+                                           vector3_scale(sin(phase) / magnitude, tangent));
+    vector3_spherical_angles(next, &rotor->qp[IPHI], &rotor->qp[ITHETA]);
+    rotor->qp[IPPHI] = axis.z;
+    rotor->qp[IPTHETA] = vector3_dot(axis, vector3_azimuthal_unit(rotor->qp[IPHI]));
+}
+
+/**
+ * @brief Set a canonical orbit at the upstream crossing of the entry sphere.
+ *
+ * The bath samplers use the same geometry for a supplied direction and impact
+ * parameter. Lengths, reduced mass, and speed are in atomic units.
+ * @return Free-flight time from the crossing to closest approach in atomic units.
+ */
+double set_incoming_pair_orbit(double qp[ORBITAL_QP_SIZE], double mu, double radius, double impact,
+                               double speed, OrbitalVector direction, double direction_phi,
+                               double impact_phi) {
+    double chord = sqrt((radius - impact) * (radius + impact));
+
+    OrbitalVector ephi = vector3_azimuthal_unit(direction_phi);
+    OrbitalVector etheta = vector3_cross(ephi, direction);
+    OrbitalVector transverse =
+        vector3_add(vector3_scale(cos(impact_phi), etheta), vector3_scale(sin(impact_phi), ephi));
+
+    OrbitalVector r =
+        vector3_subtract(vector3_scale(impact, transverse), vector3_scale(chord, direction));
+    vector3_spherical_angles(r, &qp[IPHI], &qp[ITHETA]);
+
+    OrbitalVector local_phi = vector3_azimuthal_unit(qp[IPHI]);
+    OrbitalVector local_theta = vector3_cross(local_phi, vector3_radial_unit(qp[IPHI], qp[ITHETA]));
+
+    qp[IR] = radius;
+    qp[IPR] = -mu * speed * chord / radius;
+    qp[IPPHI] = mu * speed * vector3_cross(r, direction).z;
+    qp[IPTHETA] = mu * speed * radius * vector3_dot(direction, local_theta);
+
+    return chord / speed;
+}
+
+/**
+ * @brief Sample a speed from a Maxwell distribution weighted by speed.
+ *
+ * The thermal pair sampler and the conditional mini-MD proposal use this
+ * draw from the initialized mtwist stream.
+ * @param[in] sigma Standard deviation of one velocity component in atomic units.
+ * @return Sampled speed in atomic units.
+ */
+double sample_flux_weighted_speed(double sigma) {
+    const double first = generate_open_uniform();
+    const double second = generate_open_uniform();
+    return sigma * sqrt(-2. * log(first * second));
+}
+
+/**
+ * @brief Average the relative speed over thermal atoms at fixed molecule speed.
+ *
+ * The conditional mini-MD arrival intensity uses this moment of the shifted
+ * Maxwell distribution. Near zero speed, use the series to avoid division by
+ * the dimensionless speed.
+ */
+double mean_maxwell_relative_speed(double speed, double sigma) {
+    const double a = speed / sigma;
+    const double factor = sqrt(2. / M_PI);
+    if (a < 1e-4) {
+        return 2. * sigma * factor * (1. + a * a / 6.);
+    }
+    return sigma * (factor * exp(-a * a / 2.) + (a + 1. / a) * erf(a / sqrt(2.)));
+}
+
+/**
+ * @brief Sample an incoming thermal pair orbit using the initialized mtwist stream.
+ *
+ * Draw uniformly by area on the impact disk and by speed from the Maxwell
+ * incoming flux. This initializes thermal bath entrances and the provisional
+ * pair solver.
+ * @param[out] qp Canonical coordinates and momenta at the upstream crossing.
+ * @param[in] mu Reduced mass in atomic units.
+ * @param[in] radius Entry radius in bohr.
+ * @param[in] sigma Standard deviation of a relative velocity component in atomic units.
+ * @return The sampled impact parameter in bohr.
+ */
+double sample_incoming_pair_orbit(double qp[ORBITAL_QP_SIZE], double mu, double radius,
+                                  double sigma) {
+    const double impact = radius * sqrt(mt_drand());
+    const double speed = sample_flux_weighted_speed(sigma);
+    const double phi = 2. * M_PI * mt_drand();
+    const double theta = acos(2. * generate_open_uniform() - 1.);
+    const double psi = 2. * M_PI * mt_drand();
+
+    set_incoming_pair_orbit(qp, mu, radius, impact, speed, vector3_radial_unit(phi, theta), phi,
+                            psi);
+
+    return impact;
+}
 
 double torque_monomer(Monomer *m)
 // torque: T = dJ/dt 
@@ -656,45 +759,34 @@ void rhsMonomer(Monomer *m, double *deriv)
     } 
 }
 
-void extract_dVdq_and_write_into_monomers(MoleculeSystem *ms) 
-{
-    memcpy(ms->m1.dVdq, ms->dVdq + 3,                            (ms->m1.t%MODULO_BASE)/2 * sizeof(double));
-    memcpy(ms->m2.dVdq, ms->dVdq + 3 + (ms->m1.t%MODULO_BASE)/2, (ms->m2.t%MODULO_BASE)/2 * sizeof(double));
-    
-    // for (size_t i = 0; i < ms->m1.t%MODULO_BASE/2; ++i) {
-    //   printf("m1.dVdq[%zu] = %.10e\n", i, ms->m1.dVdq[i]);
-    // }
-
-    // for (size_t i = 0; i < ms->m2.t%MODULO_BASE/2; ++i) {
-    //   printf("m2.dVdq[%zu] = %.10e\n", i, ms->m2.dVdq[i]);
-    // }
+void extract_dVdq_and_write_into_monomers(MoleculeSystem *ms) {
+    size_t n1 = (ms->m1.t % MODULO_BASE) / 2, n2 = (ms->m2.t % MODULO_BASE) / 2;
+    if (n1) memcpy(ms->m1.dVdq, ms->dVdq + 3, n1 * sizeof(double));
+    if (n2) memcpy(ms->m2.dVdq, ms->dVdq + 3 + n1, n2 * sizeof(double));
 }
 
-int rhs(realtype t, N_Vector y, N_Vector ydot, void *data)
-/** 
- * @brief @ref rhs function is passed to `CVode` library to propagate the trajectory. First, the phase-point coordinates are stored into @ref MoleculeSystem struct. 
- * A contiguous vector of coordinates is assembled via @ref extract_q_and_write_into_ms. Next, by calling the external function @ref dpes, the derivatives of potential 
- * energy are computed  and stored into MoleculeSystem::dVdq field. The components of derivative vector are then copied into the field Monomer::dVdq of the corresponding 
- * @ref Monomer via the call to @ref extract_dVdq_and_write_into_monomers. The right-hand side of Hamilton's equations with respect to intermolecular degrees of freedom 
- * are readily obtained and filled into output `ydot`, while the derivatives with respect to monomer's coordinates are handled by @ref rhsMonomer function.
- */ 
-{
-    UNUSED(t);
+static void extract_q(const double *qp, double *q, size_t size) {
+    for (size_t k = 0; k < size; k += 2)
+        q[k / 2] = qp[k];
+}
 
-    assert(data != NULL); 
-    MoleculeSystem *ms = (MoleculeSystem*) data;
-    put_qp_into_ms(ms, (Array){.data = N_VGetArrayPointer(y), .n = ms->QP_SIZE});
-    
-    extract_q_and_write_into_ms(ms);
-    dpes(ms->intermediate_q, ms->dVdq);
-    extract_dVdq_and_write_into_monomers(ms);
-    
-    double Phi    = ms->intermolecular_qp[IPHI]; UNUSED(Phi);
-    double pPhi   = ms->intermolecular_qp[IPPHI];
-    double Theta  = ms->intermolecular_qp[ITHETA];
-    double pTheta = ms->intermolecular_qp[IPTHETA];
-    double R      = ms->intermolecular_qp[IR];
-    double pR     = ms->intermolecular_qp[IPR];
+static void extract_pair_q(const double *orbit, const Monomer *m1, const Monomer *m2, double *q) {
+    size_t n1 = m1->t % MODULO_BASE;
+    extract_q(orbit, q, ORBITAL_QP_SIZE);
+    extract_q(m1->qp, q + 3, n1);
+    extract_q(m2->qp, q + 3 + n1 / 2, m2->t % MODULO_BASE);
+}
+
+static void rhs_pair_orbit(const double *orbit, const Monomer *m1, const Monomer *m2, double mu,
+                           double *q, double *dVdq, double *deriv) {
+    extract_pair_q(orbit, m1, m2, q);
+    dpes(q, dVdq);
+
+    double pPhi = orbit[IPPHI];
+    double Theta = orbit[ITHETA];
+    double pTheta = orbit[IPTHETA];
+    double R = orbit[IR];
+    double pR = orbit[IPR];
 
     double R2 = R * R;
     double R3 = R2 * R;
@@ -702,38 +794,72 @@ int rhs(realtype t, N_Vector y, N_Vector ydot, void *data)
     double cosTheta = cos(Theta);
     double sinTheta2 = sinTheta * sinTheta;
     double sinTheta3 = sinTheta2 * sinTheta;
-    
-    NV_Ith_S(ydot, IR)      = pR / ms->mu;
-    NV_Ith_S(ydot, IPR)     = pTheta * pTheta / (ms->mu * R3) + pPhi * pPhi / (ms->mu * R3 * sinTheta2) - ms->dVdq[IR/2];
-    NV_Ith_S(ydot, IPHI)    = pPhi / (ms->mu * R2 * sinTheta2);
-    NV_Ith_S(ydot, IPPHI)   = -ms->dVdq[IPHI/2];
-    NV_Ith_S(ydot, ITHETA)  = pTheta / (ms->mu * R2);
-    NV_Ith_S(ydot, IPTHETA) = pPhi * pPhi * cosTheta / (ms->mu * R2 * sinTheta3) - ms->dVdq[ITHETA/2]; 
-    
-    double rhs_monomer1[ms->m1.t%MODULO_BASE];
-    rhsMonomer(&ms->m1, rhs_monomer1);
-    for (size_t i = 0; i < ms->m1.t%MODULO_BASE; ++i) {
-        NV_Ith_S(ydot, i + 6) = rhs_monomer1[i];
-    }
 
-    double rhs_monomer2[ms->m2.t%MODULO_BASE];
-    rhsMonomer(&ms->m2, rhs_monomer2);
-    for (size_t i = 0; i < ms->m2.t%MODULO_BASE; ++i) {
-        NV_Ith_S(ydot, i + 6 + (ms->m1.t%MODULO_BASE)) = rhs_monomer2[i];
-    }
-    
-    //for (size_t i = 0; i < 10; ++i) {
-    //    printf("y(%zu) = %.15e\n", i, NV_Ith_S(y, i)); 
-    //}
-
-    //for (size_t i = 0; i < 10; ++i) {
-    //    printf("ydot(%zu) = %.15e\n", i, NV_Ith_S(ydot, i));
-    //}
-    //assert(false);
-
-    return 0;
+    deriv[IR] = pR / mu;
+    deriv[IPR] = pTheta * pTheta / (mu * R3) + pPhi * pPhi / (mu * R3 * sinTheta2) - dVdq[IR / 2];
+    deriv[IPHI] = pPhi / (mu * R2 * sinTheta2);
+    deriv[IPPHI] = -dVdq[IPHI / 2];
+    deriv[ITHETA] = pTheta / (mu * R2);
+    deriv[IPTHETA] = pPhi * pPhi * cosTheta / (mu * R2 * sinTheta3) - dVdq[ITHETA / 2];
 }
 
+void rhsIntermolecular(MoleculeSystem *ms, double *deriv) {
+    rhs_pair_orbit(ms->intermolecular_qp, &ms->m1, &ms->m2, ms->mu, ms->intermediate_q, ms->dVdq,
+                   deriv);
+    extract_dVdq_and_write_into_monomers(ms);
+}
+
+/** @brief CVODE right-hand side for a reference monomer and its relative orbits. */
+int rhs(realtype t, N_Vector y, N_Vector ydot, void *data) {
+    UNUSED(t);
+
+    assert(data != NULL);
+    MoleculeSystem *ms = data;
+
+    if (!ms->monomer_count || (ms->monomer_count > 2 && !ms->add_kinetic_coupling)) return -1;
+
+    size_t size = molecule_system_qp_size(ms);
+    if ((size_t)NV_LENGTH_S(y) != size || (size_t)NV_LENGTH_S(ydot) != size) return -1;
+
+    double *qp = N_VGetArrayPointer(y), *deriv = N_VGetArrayPointer(ydot);
+    put_qp_into_ms(ms, (Array){.data = qp, .n = size});
+    size_t reference_angles = (ms->m1.t % MODULO_BASE) / 2;
+
+    if (ms->monomer_count > 1) {
+        rhsIntermolecular(ms, deriv);
+    } else if (reference_angles) {
+        memset(ms->m1.dVdq, 0, reference_angles * sizeof(double));
+    }
+
+    for (size_t i = 2; i < ms->monomer_count; ++i) {
+        OrbitingMonomer *member = &ms->extra[i - 2];
+        Monomer *partner = &member->monomer;
+        double mu = ms->mu;
+        if (partner->mass != ms->m2.mass) {
+            double smaller = fmin(ms->m1.mass, partner->mass);
+            mu = smaller / (1. + smaller / fmax(ms->m1.mass, partner->mass));
+            if (!(mu > 0.) || !isfinite(mu)) return -1;
+        }
+        double q[3 + MAX_MONOMER_QP_SIZE], dVdq[3 + MAX_MONOMER_QP_SIZE];
+        rhs_pair_orbit(member->qp, &ms->m1, partner, mu, q, dVdq,
+                       deriv + ORBITAL_QP_SIZE * (i - 1));
+        for (size_t k = 0; k < reference_angles; ++k) {
+            ms->m1.dVdq[k] += dVdq[3 + k];
+        }
+        size_t partner_angles = (partner->t % MODULO_BASE) / 2;
+        if (partner_angles)
+            memcpy(partner->dVdq, dVdq + 3 + reference_angles, partner_angles * sizeof(double));
+    }
+    if (ms->monomer_count > 2) ms->add_kinetic_coupling(ms, qp, deriv);
+
+    size_t offset = ORBITAL_QP_SIZE * (ms->monomer_count - 1);
+    for (size_t i = 0; i < ms->monomer_count; ++i) {
+        Monomer *monomer = molecule_system_monomer(ms, i);
+        rhsMonomer(monomer, deriv + offset);
+        offset += monomer->t % MODULO_BASE;
+    }
+    return 0;
+}
 
 gsl_matrix* compute_numerical_jac(void (*transform_angles)(double *qlab, double *qmol), double *qlab, size_t ninput_coordinates, size_t noutput_coordinates, size_t order)
 /** 
@@ -1158,152 +1284,188 @@ Array compute_numerical_rhs(MoleculeSystem *ms, size_t order)
     return derivatives;
 }
 
-double kinetic_energy(MoleculeSystem *ms) 
 /**
- * @brief Function @ref kinetic_energy computes the kinetic energy at the phase-point stored in @ref MoleculeSystem.
+ * @brief Compute the rotational energy of one monomer.
  *
- * The kinetic energy in the laboratory frame of reference is calculated in parts. The part corresponding to intermolecular degrees of freedom:
- * \f[
- *     T_\textrm{int} = \frac{p_R^2}{2 \mu} + \frac{p_\Theta^2}{2 \mu R^2} + \frac{p_\Phi^2}{2\mu R^2 \sin^2 \Theta};
- * \f]
- *
- * to linear molecule:
- * \f[ 
- *     T_\textrm{lin} = \frac{p_\theta^2}{2 I} + \frac{p_\varphi^2}{2 I \sin^2 \theta};
- * \f]
- * and to rotor:
- * \f[
- *     T_\textrm{rotor} = \frac{1}{2 I_1 \sin^2 \theta_2} \Big[ \left( p_\varphi - p_\psi \cos \theta \right) \sin \psi + p_\theta \sin \theta \cos \psi \Big]^2 \\
- *     + \frac{1}{2 I_2 \sin^2 \theta} \Big[ \left( p_\varphi - p_\psi \cos \theta \right) \cos \psi - p_\theta \sin \theta \sin \psi \Big]^2 \\
- *     + \frac{1}{2 I_3} \left( p_\psi \right)^2.
- * \f] 
+ * The pair Hamiltonian and the mini-MD ledger use the same expression. In
+ * mini-MD it also isolates the energy jump at fixed geometry during projection.
  */
-{
-    double Phi = ms->intermolecular_qp[IPHI]; UNUSED(Phi);
-    double pPhi = ms->intermolecular_qp[IPPHI];
-    double Theta = ms->intermolecular_qp[ITHETA];
-    double pTheta = ms->intermolecular_qp[IPTHETA];
-    double R = ms->intermolecular_qp[IR];
-    double pR = ms->intermolecular_qp[IPR];
-    
-    double sinTheta = sin(Theta);
-   
-    double KIN1 = pR * pR / (2.0 * ms->mu) + pTheta * pTheta / (2.0 * ms->mu * R * R) + pPhi * pPhi / (2.0 * ms->mu * R * R * sinTheta * sinTheta);
-    double KIN2 = 0.0;
-    double KIN3 = 0.0;
-
-    switch (ms->m1.t) {
-        case ATOM: break;
-        case LINEAR_MOLECULE_REQ_INTEGER: 
-        case LINEAR_MOLECULE_REQ_HALFINTEGER: 
-        case LINEAR_MOLECULE: {
-          double phi1t    = ms->m1.qp[IPHI]; UNUSED(phi1t);
-          double pphi1t   = ms->m1.qp[IPPHI];
-          double theta1t  = ms->m1.qp[ITHETA];
-          double ptheta1t = ms->m1.qp[IPTHETA];
-          
-          double sin_theta1t = sin(theta1t);
-           
-          KIN2 = ptheta1t * ptheta1t / (2.0 * ms->m1.II[0]) + pphi1t * pphi1t / (2.0 * ms->m1.II[1] * sin_theta1t * sin_theta1t);
-          break;
+double monomer_kinetic_energy(const Monomer *monomer) {
+    switch (monomer->t) {
+        case ATOM:
+            return 0.;
+        case LINEAR_MOLECULE:
+        case LINEAR_MOLECULE_REQ_INTEGER:
+        case LINEAR_MOLECULE_REQ_HALFINTEGER: {
+            const double axial_momentum = monomer->qp[IPPHI];
+            const double polar_momentum = monomer->qp[IPTHETA];
+            const double sin_theta = sin(monomer->qp[ITHETA]);
+            return polar_momentum * polar_momentum / (2. * monomer->II[0]) +
+                   axial_momentum * axial_momentum / (2. * monomer->II[1] * sin_theta * sin_theta);
         }
-        case ROTOR_REQUANTIZED_ROTATION: 
-        case ROTOR: {
-          double phi1t    = ms->m1.qp[IPHI]; UNUSED(phi1t);
-          double pphi1t   = ms->m1.qp[IPPHI];
-          double theta    = ms->m1.qp[ITHETA];
-          double ptheta1t = ms->m1.qp[IPTHETA];
-          double psi      = ms->m1.qp[IPSI];
-          double ppsi1t   = ms->m1.qp[IPPSI];
-
-          double sin_theta = sin(theta);
-          double cos_theta = cos(theta);
-
-          double sin_psi = sin(psi); 
-          double cos_psi = cos(psi);
-
-          KIN2 = ((pphi1t - ppsi1t * cos_theta) * sin_psi + ptheta1t * sin_theta * cos_psi) * \
-                 ((pphi1t - ppsi1t * cos_theta) * sin_psi + ptheta1t * sin_theta * cos_psi) / (2.0 * ms->m1.II[0] * sin_theta * sin_theta) + \
-                 ((pphi1t - ppsi1t * cos_theta) * cos_psi - ptheta1t * sin_theta * sin_psi) * \
-                 ((pphi1t - ppsi1t * cos_theta) * cos_psi - ptheta1t * sin_theta * sin_psi) / (2.0 * ms->m1.II[1] * sin_theta * sin_theta) + \
-                 ppsi1t * ppsi1t / (2.0 * ms->m1.II[2]);
-          break;
+        case ROTOR:
+        case ROTOR_REQUANTIZED_ROTATION: {
+            const double theta = monomer->qp[ITHETA];
+            const double psi = monomer->qp[IPSI];
+            const double p_phi = monomer->qp[IPPHI];
+            const double p_theta = monomer->qp[IPTHETA];
+            const double p_psi = monomer->qp[IPPSI];
+            const double sin_theta = sin(theta);
+            const double cos_theta = cos(theta);
+            const double sin_psi = sin(psi);
+            const double cos_psi = cos(psi);
+            const double j1 = (p_phi - p_psi * cos_theta) * sin_psi + p_theta * sin_theta * cos_psi;
+            const double j2 = (p_phi - p_psi * cos_theta) * cos_psi - p_theta * sin_theta * sin_psi;
+            return j1 * j1 / (2. * monomer->II[0] * sin_theta * sin_theta) +
+                   j2 * j2 / (2. * monomer->II[1] * sin_theta * sin_theta) +
+                   p_psi * p_psi / (2. * monomer->II[2]);
         }
     }
-    
-    switch (ms->m2.t) {
-        case ATOM: break;
-        case LINEAR_MOLECULE_REQ_INTEGER: 
-        case LINEAR_MOLECULE_REQ_HALFINTEGER: 
-        case LINEAR_MOLECULE: { 
-          double phi2t    = ms->m2.qp[IPHI]; UNUSED(phi2t);
-          double pphi2t   = ms->m2.qp[IPPHI];
-          double theta2t  = ms->m2.qp[ITHETA];
-          double ptheta2t = ms->m2.qp[IPTHETA];
-          
-          double sin_theta2t = sin(theta2t);
-    
-          KIN3 = ptheta2t * ptheta2t / (2.0 * ms->m2.II[0]) + pphi2t * pphi2t / (2.0 * ms->m2.II[1] * sin_theta2t * sin_theta2t);
-          break;
-        }
-        case ROTOR_REQUANTIZED_ROTATION:
-        case ROTOR: {
-          double phi2t    = ms->m2.qp[IPHI]; UNUSED(phi2t);
-          double pphi2t   = ms->m2.qp[IPPHI];
-          double theta2t  = ms->m2.qp[ITHETA];
-          double ptheta2t = ms->m2.qp[IPTHETA];
-          double psi2t    = ms->m2.qp[IPSI];
-          double ppsi2t   = ms->m2.qp[IPPSI];
-
-          double sin_theta2t = sin(theta2t);
-          double cos_theta2t = cos(theta2t);
-
-          double sin_psi2t = sin(psi2t);
-          double cos_psi2t = cos(psi2t);
-
-          KIN3 = ((pphi2t - ppsi2t * cos_theta2t) * sin_psi2t + ptheta2t * sin_theta2t * cos_psi2t) * \
-                 ((pphi2t - ppsi2t * cos_theta2t) * sin_psi2t + ptheta2t * sin_theta2t * cos_psi2t) / (2.0 * ms->m2.II[0] * sin_theta2t * sin_theta2t) + \
-                 ((pphi2t - ppsi2t * cos_theta2t) * cos_psi2t - ptheta2t * sin_theta2t * sin_psi2t) * \
-                 ((pphi2t - ppsi2t * cos_theta2t) * cos_psi2t - ptheta2t * sin_theta2t * sin_psi2t) / (2.0 * ms->m2.II[1] * sin_theta2t * sin_theta2t) + \
-                 ppsi2t * ppsi2t / (2.0 * ms->m2.II[2]);
-          break;
-        }
-    }
-
-
-    return KIN1 + KIN2 + KIN3;
+    UNREACHABLE("monomer_kinetic_energy");
+    return 0.;
 }
 
-void put_qp_into_ms(MoleculeSystem *ms, Array qp)
-// NOTE:
-// PHI PPHI THETA PTHETA R PR 
-// for monomers in the same order
-{
-    assert(qp.n == 6 + (ms->m1.t%MODULO_BASE) + (ms->m2.t%MODULO_BASE));
+/**
+ * @brief Transform a canonical relative orbit momentum to Cartesian components.
+ *
+ * Mini-MD uses this transform for the centre-of-mass changes and for energy.
+ * Its multi-orbit RHS additionally requests the canonical derivatives.
+ *
+ * @param[in] orbit Canonical phase point ordered by Phi, Theta and R.
+ * @param[out] workspace Optional momentum and its derivatives at fixed q or p.
+ */
+OrbitalVector orbit_cartesian_momentum(const double orbit[ORBITAL_QP_SIZE],
+                                       OrbitalMomentum *workspace) {
+    OrbitalVector er, et, ep;
+    const double theta = orbit[ITHETA];
+    vector3_spherical_basis(orbit[IPHI], theta, &er, &et, &ep);
+    const double r = orbit[IR];
+    const double sin_theta = sin(theta);
+    const double radial = orbit[IPR];
+    const double polar = orbit[IPTHETA] / r;
+    const double azimuthal = orbit[IPPHI] / (r * sin_theta);
+    const OrbitalVector tangent =
+        vector3_add(vector3_scale(polar, et), vector3_scale(azimuthal, ep));
+    const OrbitalVector momentum = vector3_add(vector3_scale(radial, er), tangent);
+    if (workspace) {
+        const double cos_theta = cos(theta);
+        workspace->p = momentum;
+        workspace->dp[0] = vector3_scale(1. / (r * sin_theta), ep);
+        workspace->dp[1] = vector3_scale(1. / r, et);
+        workspace->dp[2] = er;
+        const OrbitalVector phi_basis =
+            vector3_add(vector3_scale(sin_theta, er), vector3_scale(cos_theta, et));
+        workspace->dq[0] =
+            vector3_subtract(vector3_scale(radial * sin_theta + polar * cos_theta, ep),
+                             vector3_scale(azimuthal, phi_basis));
+        const OrbitalVector polar_derivative =
+            vector3_subtract(vector3_scale(radial, et), vector3_scale(polar, er));
+        workspace->dq[1] = vector3_subtract(polar_derivative,
+                                            vector3_scale(azimuthal * cos_theta / sin_theta, ep));
+        workspace->dq[2] = vector3_scale(-1. / r, tangent);
+    }
+    return momentum;
+}
 
-    memcpy(ms->intermolecular_qp, qp.data,                          6*sizeof(double));
-    memcpy(ms->m1.qp,             qp.data+6,                        (ms->m1.t%MODULO_BASE)*sizeof(double));
-    memcpy(ms->m2.qp,             qp.data+6+(ms->m1.t%MODULO_BASE), (ms->m2.t%MODULO_BASE)*sizeof(double));
+/**
+ * @brief Compute the kinetic energy in the active centre-of-mass frame.
+ *
+ * Keep the native pair expression for pair modes and the one-atom mini-MD
+ * limit. With several atoms, include the recoil energy of the shared molecule.
+ */
+double kinetic_energy(MoleculeSystem *ms) {
+    if (ms->monomer_count == 2) {
+        const double *orbit = ms->intermolecular_qp;
+        const double p_phi = orbit[IPPHI];
+        const double p_theta = orbit[IPTHETA];
+        const double p_r = orbit[IPR];
+        const double r = orbit[IR];
+        const double sin_theta = sin(orbit[ITHETA]);
+        const double translation = p_r * p_r / (2. * ms->mu) +
+                                   p_theta * p_theta / (2. * ms->mu * r * r) +
+                                   p_phi * p_phi / (2. * ms->mu * r * r * sin_theta * sin_theta);
+        return translation + monomer_kinetic_energy(&ms->m1) + monomer_kinetic_energy(&ms->m2);
+    }
+
+    double energy = monomer_kinetic_energy(&ms->m1);
+    OrbitalVector total_momentum = {0};
+    for (size_t i = 1; i < ms->monomer_count; ++i) {
+        const Monomer *partner = molecule_system_monomer(ms, i);
+        const OrbitalVector momentum = orbit_cartesian_momentum(molecule_system_orbit(ms, i), NULL);
+        energy += vector3_dot(momentum, momentum) / (2. * partner->mass);
+        energy += monomer_kinetic_energy(partner);
+        total_momentum = vector3_add(total_momentum, momentum);
+    }
+    if (ms->monomer_count > 1) {
+        energy += vector3_dot(total_momentum, total_momentum) / (2. * ms->m1.mass);
+    }
+    return energy;
+}
+
+Monomer *molecule_system_monomer(MoleculeSystem *ms, size_t index) {
+    assert(index < ms->monomer_count);
+    if (index == 0) return &ms->m1;
+    if (index == 1) return &ms->m2;
+    return &ms->extra[index - 2].monomer;
+}
+
+double *molecule_system_orbit(MoleculeSystem *ms, size_t index) {
+    assert(index > 0 && index < ms->monomer_count);
+    return index == 1 ? ms->intermolecular_qp : ms->extra[index - 2].qp;
+}
+
+OrbitWorkspace *molecule_system_orbit_work(MoleculeSystem *ms, size_t index) {
+    assert(index > 0 && index < ms->monomer_count);
+    return index == 1 ? &ms->m2_orbit_work : &ms->extra[index - 2].work;
+}
+
+size_t molecule_system_qp_size(const MoleculeSystem *ms) {
+    assert(ms->monomer_count > 0);
+    size_t size = ORBITAL_QP_SIZE * (ms->monomer_count - 1) + ms->m1.t % MODULO_BASE;
+    if (ms->monomer_count > 1) size += ms->m2.t % MODULO_BASE;
+    for (size_t i = 2; i < ms->monomer_count; ++i)
+        size += ms->extra[i - 2].monomer.t % MODULO_BASE;
+    return size;
+}
+
+/* Orbit blocks (Phi, pPhi, Theta, pTheta, R, pR), then internal monomer blocks. */
+void put_qp_into_ms(MoleculeSystem *ms, Array qp) {
+    assert(qp.n == molecule_system_qp_size(ms));
+    size_t offset = 0;
+    for (size_t i = 1; i < ms->monomer_count; ++i) {
+        memcpy(molecule_system_orbit(ms, i), qp.data + offset, ORBITAL_QP_SIZE * sizeof(double));
+        offset += ORBITAL_QP_SIZE;
+    }
+    for (size_t i = 0; i < ms->monomer_count; ++i) {
+        Monomer *monomer = molecule_system_monomer(ms, i);
+        size_t size = monomer->t % MODULO_BASE;
+        if (size) memcpy(monomer->qp, qp.data + offset, size * sizeof(double));
+        offset += size;
+    }
 }
 
 void get_qp_from_ms(MoleculeSystem *ms, Array *qp) {
-    assert(qp->n == ms->QP_SIZE);
-
-    memcpy(qp->data,                          ms->intermolecular_qp, 6*sizeof(double));
-    memcpy(qp->data+6,                        ms->m1.qp,             (ms->m1.t%MODULO_BASE)*sizeof(double));
-    memcpy(qp->data+6+(ms->m1.t%MODULO_BASE), ms->m2.qp,             (ms->m2.t%MODULO_BASE)*sizeof(double));
-}
-
-void extract_q(double *qp, double *q, size_t QP_SIZE) {
-    for (size_t k = 0; k < QP_SIZE; k += 2) {
-        q[k / 2] = qp[k]; 
+    assert(qp->n == molecule_system_qp_size(ms));
+    size_t offset = 0;
+    for (size_t i = 1; i < ms->monomer_count; ++i) {
+        memcpy(qp->data + offset, molecule_system_orbit(ms, i), ORBITAL_QP_SIZE * sizeof(double));
+        offset += ORBITAL_QP_SIZE;
+    }
+    for (size_t i = 0; i < ms->monomer_count; ++i) {
+        Monomer *monomer = molecule_system_monomer(ms, i);
+        size_t size = monomer->t % MODULO_BASE;
+        if (size) memcpy(qp->data + offset, monomer->qp, size * sizeof(double));
+        offset += size;
     }
 }
 
 void extract_q_and_write_into_ms(MoleculeSystem *ms) {
-    extract_q(ms->intermolecular_qp, ms->intermediate_q,                              6);
-    extract_q(ms->m1.qp,             ms->intermediate_q+6/2,                          ms->m1.t%MODULO_BASE);
-    extract_q(ms->m2.qp,             ms->intermediate_q+6/2+(ms->m1.t%MODULO_BASE)/2, ms->m2.t%MODULO_BASE);
+    extract_pair_q(ms->intermolecular_qp, &ms->m1, &ms->m2, ms->intermediate_q);
+}
+
+void extract_orbit_pair_q(MoleculeSystem *ms, size_t index, double *q) {
+    extract_pair_q(molecule_system_orbit(ms, index), &ms->m1, molecule_system_monomer(ms, index),
+                   q);
 }
 
 void invert_momenta(MoleculeSystem *ms) 
@@ -1324,21 +1486,41 @@ void invert_momenta(MoleculeSystem *ms)
     }
 }
 
-
-double Hamiltonian(MoleculeSystem *ms)
 /**
- * @brief Function @ref Hamiltonian calls @ref kinetic_energy function to compute kinetic energy, assembles a contiguous vector of coordinates 
- * via calling @ref extract_q_and_write_into_ms and passes it to external @ref pes function. The obtained values are added and returned. 
+ * @brief Evaluate the Hamiltonian of the current active composition.
+ *
+ * Pair modes keep their native callback coordinates. Mini-MD sums the
+ * reference-atom potentials over the active orbits and uses the same
+ * centre-of-mass energy as the equations of motion.
  */
-{
-    extract_q_and_write_into_ms(ms);
+double Hamiltonian(MoleculeSystem *ms) {
+    if (ms->monomer_count == 2) {
+        extract_q_and_write_into_ms(ms);
+        const double potential = pes(ms->intermediate_q);
+        return kinetic_energy(ms) + potential;
+    }
 
-    double V = pes(ms->intermediate_q);
-    double K = kinetic_energy(ms); 
+    double energy = kinetic_energy(ms);
+    double q[3 + MAX_MONOMER_QP_SIZE];
+    for (size_t i = 1; i < ms->monomer_count; ++i) {
+        extract_orbit_pair_q(ms, i, q);
+        energy += pes(q);
+    }
+    return energy;
+}
 
-    //printf("R = %.5f V = %.5f\n", ms->intermolecular_qp[IR], V * HTOCM);
-
-    return K + V; 
+/**
+ * @brief Draw from the open unit interval using the initialized mtwist stream.
+ *
+ * Mini-MD needs positive variates for logarithms and polar angles away from
+ * the coordinate singularities.
+ */
+double generate_open_uniform(void) {
+    double value;
+    do {
+        value = mt_drand();
+    } while (value == 0.);
+    return value;
 }
 
 double generate_normal(double sigma) 
@@ -1367,12 +1549,61 @@ double generate_normal(double sigma)
     return r;
 }
 
-void q_generator(MoleculeSystem *ms, CalcParams *params)
 /**
- * @brief Function @ref q_generator generates \f$ R \f$ with density \f$ \rho \sim R^2 \f$ in the range [`params.sampler_Rmin`, `params.sampler_Rmax`]. 
- * The distributions of \f$ \varphi, \psi \f$ are \f$ \varphi, \psi \sim U[0, 2\pi] \f$ and for \f$ \theta \f$ is \f$ \cos \theta \sim U[0, 1] \f$. 
- * Implemented for intermolecular degrees of freedom, linear molecule and rotor. 
- */ 
+ * @brief Set an isotropic linear rotor orientation from two uniform variates.
+ *
+ * Pair phase-space sampling and mini-MD use the same angle convention while
+ * drawing variates from their own random streams.
+ * @param[in,out] rotor Linear monomer with allocated canonical coordinates.
+ * @param[in] azimuth_draw Uniform variate for the azimuth in [0, 1).
+ * @param[in] polar_draw Uniform variate mapped to the cosine of the polar angle.
+ */
+void linear_rotor_set_isotropic_angles(Monomer *rotor, double azimuth_draw, double polar_draw) {
+    rotor->qp[IPHI] = 2. * M_PI * azimuth_draw;
+    rotor->qp[ITHETA] = acos(2. * polar_draw - 1.);
+}
+
+/**
+ * @brief Convert a local linear-rotor momentum into its canonical azimuthal momentum.
+ *
+ * The local component is measured per unit arc on the orientation sphere.
+ * Thermal and fixed-angular-momentum sampling use the same spherical metric
+ * factor at the current polar angle.
+ */
+double linear_rotor_canonical_p_phi(const Monomer *rotor, double local_momentum) {
+    return local_momentum * sin(rotor->qp[ITHETA]);
+}
+
+/**
+ * @brief Sample an isotropic phase point for a linear rotor at fixed angular momentum.
+ *
+ * The axis is uniform on the sphere and the momentum direction is uniform
+ * in the plane perpendicular to the axis. Each calculation mode supplies
+ * its own variates in its established draw order. The angles are in radians
+ * and the momenta are in atomic units.
+ * @param[in,out] rotor Linear monomer whose canonical phase point is set.
+ * @param[in] j Nonnegative angular momentum magnitude in atomic units.
+ * @param[in] azimuth_draw Uniform variate in [0, 1) for the axis azimuth.
+ * @param[in] polar_draw Uniform variate in [0, 1) for the cosine of the polar angle.
+ * @param[in] tangent_draw Uniform variate in [0, 1) for the momentum direction.
+ */
+static void sample_rotor_at_fixed_j(Monomer *rotor, double j, double azimuth_draw,
+                                    double polar_draw, double tangent_draw) {
+    linear_rotor_set_isotropic_angles(rotor, azimuth_draw, polar_draw);
+
+    const double angle = 2.0 * M_PI * tangent_draw;
+    rotor->qp[IPTHETA] = j * cos(angle);
+    rotor->qp[IPPHI] = linear_rotor_canonical_p_phi(rotor, j * sin(angle));
+}
+
+/**
+ * @brief Draw coordinates for volume sampling of a pair phase point.
+ *
+ * Sample the separation with density proportional to R squared between
+ * the configured radial bounds, and sample the orbit and monomer angles
+ * isotropically in the laboratory frame.
+ */
+void q_generator(MoleculeSystem *ms, CalcParams *params)
 {
     assert(params->sampler_Rmin > 0);
     assert(params->sampler_Rmax > 0);
@@ -1391,9 +1622,10 @@ void q_generator(MoleculeSystem *ms, CalcParams *params)
         case LINEAR_MOLECULE_REQ_INTEGER:
         case LINEAR_MOLECULE_REQ_HALFINTEGER:
         case LINEAR_MOLECULE: {
-          ms->m1.qp[IPHI]   = mt_drand() * 2.0 * M_PI;
-          ms->m1.qp[ITHETA] = acos(2.0*mt_drand() - 1.0);
-          break;
+            const double azimuth_draw = mt_drand();
+            const double polar_draw = mt_drand();
+            linear_rotor_set_isotropic_angles(&ms->m1, azimuth_draw, polar_draw);
+            break;
         }
         case ROTOR: {
           ms->m1.qp[IPHI]   = mt_drand() * 2.0 * M_PI;
@@ -1411,9 +1643,10 @@ void q_generator(MoleculeSystem *ms, CalcParams *params)
         case LINEAR_MOLECULE_REQ_INTEGER:
         case LINEAR_MOLECULE_REQ_HALFINTEGER:
         case LINEAR_MOLECULE: {
-          ms->m2.qp[IPHI]   = mt_drand() * 2.0 * M_PI;
-          ms->m2.qp[ITHETA] = acos(2.0*mt_drand() - 1.0);
-          break;
+            const double azimuth_draw = mt_drand();
+            const double polar_draw = mt_drand();
+            linear_rotor_set_isotropic_angles(&ms->m2, azimuth_draw, polar_draw);
+            break;
         }
         case ROTOR: {
           ms->m2.qp[IPHI]   = mt_drand() * 2.0 * M_PI;
@@ -1427,17 +1660,21 @@ void q_generator(MoleculeSystem *ms, CalcParams *params)
     }
 }
 
+/**
+ * @brief Draw the thermal linear-rotor momenta for pair phase-space sampling.
+ *
+ * Use independent Gaussians in the local tangent plane and express the
+ * resulting momenta in the canonical coordinates used by the pair RHS.
+ */
 static void p_generator_linear_molecule(Monomer *m, double Temperature)
 {
-    double sqrt_IIKT = sqrt(m->II[0] / kBinv_Hartree * Temperature);
-    double sin_theta = sin(m->qp[ITHETA]); 
+    const double sigma = sqrt(m->II[0] / kBinv_Hartree * Temperature);
+    const double polar_draw = generate_normal(1.0);
+    const double azimuth_draw = generate_normal(1.0);
 
-    double x0 = generate_normal(1.0);
-    double x1 = generate_normal(1.0);
-   
     assert(m->II[0] == m->II[1]);
-    m->qp[IPPHI]   = sqrt_IIKT * sin_theta * x1;
-    m->qp[IPTHETA] = sqrt_IIKT * x0;
+    m->qp[IPPHI] = linear_rotor_canonical_p_phi(m, sigma) * azimuth_draw;
+    m->qp[IPTHETA] = sigma * polar_draw;
 }
 
 static void p_generator_rotor(Monomer *m, double Temperature)
@@ -2661,7 +2898,97 @@ int correlation_eval(Arena *a, MoleculeSystem *ms, Trajectory *traj, CalcParams 
 #ifdef USE_MPI
 #include "hep_hawaii.h"
 #include "nmz.h"
+#include "mini_md_bath.h"
+#include "mini_md_reservoir.h"
+#include "mini_md_trace.h"
 #include <limits.h>
+
+/**
+ * @brief Draw an initial linear-rotor phase at fixed J for mini-MD.
+ *
+ * Draw from the initialized mtwist stream and use the shared phase-point
+ * transformation. The polar variate is chosen in (0, 1).
+ */
+static void sample_mini_md_rotor_at_fixed_j(Monomer *rotor, double j) {
+    const double azimuth_draw = mt_drand();
+    const double polar_draw = generate_open_uniform();
+    const double tangent_draw = mt_drand();
+    sample_rotor_at_fixed_j(rotor, j, azimuth_draw, polar_draw, tangent_draw);
+}
+
+/**
+ * @brief Run the ROTOR_BATH_DYNAMICS calculation from its input settings.
+ *
+ * Initialize the rotor and empty bath, then advance the active system on
+ * the time grid and dispatch the boundary events. Record the laboratory dipole
+ * at every grid point. Sampling uses the mtwist stream prepared before dispatch.
+ * @param[in,out] ms Configured linear rotor and atom.
+ * @param[in] params Validated dynamics and reservoir settings.
+ * @param[in] identity Provenance supplied by the caller, or NULL when unavailable.
+ * @return Zero after successful publication of the history.
+ */
+int run_rotor_bath_dynamics(MoleculeSystem *ms, const CalcParams *params,
+                            const DriverRunIdentity *identity) {
+    const double molecule_mass = params->rotor_bath_molecule_mass;
+    const double atom_mass = params->rotor_bath_atom_mass;
+    const double temperature = params->rotor_bath_temperature;
+    const size_t points = params->MaxTrajectoryLength;
+    const double kappa = round(ms->m1.initial_j);
+    const double density = nmz_density(params->rotor_bath_pressure_bar, temperature);
+    const double thermal_energy = temperature / kBinv_Hartree;
+    const double sigma_atom = sqrt(thermal_energy / atom_mass);
+    const double inertia =
+        rotor_effective_inertia(params->rotor_bath_rigid_inertia, ms->m1.DJ, kappa);
+
+    const double step = params->sampling_time;
+    const RotorBathGrid grid = {.horizon = points - 1,
+                                .sigma_molecule = sqrt(thermal_energy / molecule_mass),
+                                .sigma_atom = sigma_atom,
+                                .mean_atom_speed = sqrt(8. / M_PI) * sigma_atom,
+                                .exposure = density * M_PI * params->R0 * params->R0 * step};
+
+    if (!isfinite(grid.exposure)) {
+        hawaii_fatal("Nonfinite atom entrance rate");
+    }
+
+    MiniMdMetadata metadata = {.params = params,
+                               .identity = identity,
+                               .rotor = &ms->m1,
+                               .number_density = density,
+                               .initial_inertia = inertia,
+                               .initial_kappa = kappa,
+                               .seed = ms->seed,
+                               .steps = grid.horizon};
+
+    MiniMdTrace trace = mini_md_open_trace(params->cf_filename);
+
+    sample_mini_md_rotor_at_fixed_j(&ms->m1, kappa);
+    ms->m1.II[0] = inertia;
+    ms->m1.II[1] = inertia;
+
+    MiniMdBath bath = mini_md_init_bath(ms, params, 0.);
+    metadata.energy = &bath.energy;
+
+    MiniMdArrivalClock arrivals = mini_md_start_arrival_clock(&bath, &grid);
+    for (size_t k = 0; k <= grid.horizon; ++k) {
+        if (k > 0) {
+            mini_md_advance_bath(&bath, k * step, arrivals.next * step);
+            mini_md_depart_atoms(&bath);
+        }
+
+        double row[MINI_MD_TRACE_COLUMNS];
+        mini_md_sample_lab_dipole(ms, params->R0, row);
+        mini_md_write_trace_row(&trace, row);
+
+        mini_md_process_arrivals(&bath, &grid, &arrivals, k);
+    }
+
+    mini_md_collect_arrival_statistics(&grid, &arrivals, &metadata);
+    mini_md_finish_trace(&trace, &metadata);
+    mini_md_free_bath(&bath);
+
+    return 0;
+}
 
 CFncArray calculate_correlation_array_and_save(MoleculeSystem *ms, CalcParams *params, double base_temperature)
 /** 
@@ -4703,27 +5030,27 @@ static int tfs_sample_unbiased(int Nmax)
     }
 }
 
-// J^2 = ptheta^2 + pphi^2/sin^2(theta)
-// ptheta = J * cos(chi)
-// pphi   = J * sin(theta) * sin(chi)
-static void tfs_sample_J_ptheta_pphi_theta_phi(double *J, double *ptheta, double *pphi, double *theta, double *phi)
-{
+/**
+ * @brief Draw a TFS carrier from the Boltzmann table and initialize its linear rotor.
+ *
+ * @param[in,out] rotor Linear monomer whose canonical phase point is set.
+ * @return Angular momentum magnitude in atomic units, J_lower + 1 for the selected line.
+ */
+static double tfs_sample_J_ptheta_pphi_theta_phi(Monomer *rotor) {
     assert(_tfs_table_generated);
 
-    *phi   = mt_drand() * 2.0 * M_PI;
-    double chi = mt_drand() * 2.0 * M_PI;
-    *theta = acos(2.0 * mt_drand() - 1.0);
+    // Preserve the TFS draw order for seeded runs.
+    const double azimuth_draw = mt_drand();
+    const double tangent_draw = mt_drand();
+    const double polar_draw = mt_drand();
 
-    int kappa = tfs_sample_unbiased(_tfs_kappamax - 1);  // kappa in [0, kappamax-1]
-    double u = mt_drand();
-    if (u < _tfs_Utable[kappa]) {
-        *J = (double)(kappa + 1);
-    } else {
-        *J = (double)(_tfs_Ktable[kappa] + 1);
-    }
+    const int index = tfs_sample_unbiased(_tfs_kappamax - 1);
+    const double choice = mt_drand();
+    const int carrier_index = choice < _tfs_Utable[index] ? index : _tfs_Ktable[index];
+    const double j = (double)(carrier_index + 1);
 
-    *ptheta = (*J) * cos(chi);
-    *pphi   = (*J) * sin(*theta) * sin(chi);
+    sample_rotor_at_fixed_j(rotor, j, azimuth_draw, polar_draw, tangent_draw);
+    return j;
 }
 
 // Compute a reasonable Jmax such that the Boltzmann weight w(Jmax) is negligible
@@ -5057,15 +5384,7 @@ if (nmz || _wrank > 0) {
             ms->m1.II[1] = IIini_m1[1];
             ms->m1.II[2] = IIini_m1[2];
 
-            // Sample J from Boltzmann distribution, then derive (ptheta, pphi, theta, phi)
-            double J_sampled, ptheta_sampled, pphi_sampled, theta_sampled, phi_sampled;
-            tfs_sample_J_ptheta_pphi_theta_phi(&J_sampled, &ptheta_sampled, &pphi_sampled,
-                                                &theta_sampled, &phi_sampled);
-
-            ms->m1.qp[IPHI]    = phi_sampled;
-            ms->m1.qp[ITHETA]  = theta_sampled;
-            ms->m1.qp[IPTHETA] = ptheta_sampled;
-            ms->m1.qp[IPPHI]   = pphi_sampled;
+            const double J_sampled = tfs_sample_J_ptheta_pphi_theta_phi(&ms->m1);
 
             double pr_mu = -ms->intermolecular_qp[IPR] / ms->mu;
 

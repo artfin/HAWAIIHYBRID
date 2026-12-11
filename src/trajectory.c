@@ -1,258 +1,302 @@
 #include "trajectory.h"
 
-#define TOLERANCE_FACTOR 1000 
-   
-Trajectory init_trajectory(MoleculeSystem *ms, double reltol)
-/** 
- * @brief @ref init_trajectory initializes a @ref Trajectory structure for propagating Hamilton's equations 
- * of motion for the provided molecule system. The trajectory will be configured with the specified
- * with the specified relative tolerance for numerical integration. The returned @ref Trajectory should be 
- * properly freed using @ref free_trajectory after use to avoid memory leaks.
- */ 
-{
-    Trajectory traj = {0};
-    
-    traj.mxsteps = 50000;
-    traj.reltol = (realtype) reltol;
+#include <limits.h>
 
-    traj.DIM = ms->QP_SIZE;
-    traj.y = make_vector(ms->QP_SIZE);
-    traj.abstol = make_vector(ms->QP_SIZE);
+#define TOLERANCE_FACTOR 1000
 
-    // allocate solver memory and use Backward Differentiation formula
-    traj.cvode_mem = CVodeCreate(CV_BDF);
-    assert(traj.cvode_mem != NULL);
+/** @brief Report a failed CVODE operation. */
+void check_cvode_status(int status, const char *operation) {
+    if (status < 0) hawaii_fatal("%s returned %d", operation, status);
+}
 
-    traj.ms = ms;
+/** @brief CVODE and its dimension-dependent resources, owned by one trajectory. */
+typedef struct TrajectorySolver {
+    size_t dimension;
+    N_Vector y, abstol, ic;
+    SUNMatrix A;
+    SUNLinearSolver LS;
+    void *cvode_mem;
+    Array temp_qp;
+    struct TrajectorySolver *next;
+} TrajectorySolver;
 
-    traj.temp_qp = create_array(ms->QP_SIZE);
-    get_qp_from_ms(ms, &traj.temp_qp);
-    memcpy(N_VGetArrayPointer(traj.y), traj.temp_qp.data, ms->QP_SIZE * sizeof(double));
-
-    traj.check_energy_conservation = true;
-
-    traj.ic = make_vector(ms->QP_SIZE);
-    for (size_t i = 0; i < ms->QP_SIZE; ++i) {
-        NV_Ith_S(traj.ic, i) = traj.temp_qp.data[i];
-    } 
-
-    // initialize the integrator memory and specify the right-hand side function, 
-    // the initial time t0, and the initial dependent variable vector
-    int flag = CVodeInit(traj.cvode_mem, rhs, 0.0 /* initial time */, traj.y);
-    if (flag < 0) {
-        fprintf(stderr, "SUNDIALS ERROR: CVodeInit -- unrecoverable error\n"); 
+/** @brief Set the scalar and vector tolerances for one cached solver. */
+static void set_solver_tolerance(TrajectorySolver *solver, realtype tolerance) {
+    N_VConst(tolerance, solver->abstol);
+    const int status = CVodeSVtolerances(solver->cvode_mem, tolerance, solver->abstol);
+    if (status < 0) {
+        fprintf(stderr, "ERROR: CVodeSVtolerances -- unrecoverable error\n");
         exit(1);
     }
+}
 
-    traj.A = SUNDenseMatrix(ms->QP_SIZE, ms->QP_SIZE);
-    assert(traj.A != NULL); 
+/** @brief Select the cached solver whose handles the trajectory uses for the next step. */
+static void use_trajectory_solver(Trajectory *traj, const TrajectorySolver *solver) {
+    traj->DIM = solver->dimension;
+    traj->y = solver->y;
+    traj->abstol = solver->abstol;
+    traj->ic = solver->ic;
+    traj->A = solver->A;
+    traj->LS = solver->LS;
+    traj->cvode_mem = solver->cvode_mem;
+    traj->temp_qp = solver->temp_qp;
+}
 
-    traj.LS = SUNDenseLinearSolver(traj.y, traj.A);
-    assert(traj.LS != NULL);
-
-    flag = CVDlsSetLinearSolver(traj.cvode_mem, traj.LS, traj.A);
-    if (flag < 0) {
-        fprintf(stderr, "SUNDIALS ERROR: CVDlsSetLinearSolver -- unrecoverable error\n"); 
-        exit(1);
+/**
+ * @brief Allocate a CVODE solver for a new canonical dimension and select it.
+ *
+ * Start from the current molecular state at the supplied time in atomic units.
+ */
+static void add_trajectory_solver(Trajectory *traj, size_t dimension, double time) {
+    if (dimension == 0 || dimension > INT_MAX) {
+        hawaii_fatal("Canonical state exceeds the CVODE vector dimension");
+    }
+    const int dim = (int)dimension;
+    TrajectorySolver *solver = malloc(sizeof(*solver));
+    if (!solver) {
+        hawaii_fatal("Cannot allocate trajectory solver");
     }
 
-    set_tolerance(&traj, reltol);
-    
-    // number of internal steps before tout; default is 500
-    CVodeSetMaxNumSteps(traj.cvode_mem, traj.mxsteps);
+    solver->dimension = dimension;
+    solver->y = make_vector(dim);
+    solver->abstol = make_vector(dim);
+    solver->cvode_mem = CVodeCreate(CV_BDF);
+    assert(solver->cvode_mem != NULL);
 
-    // the function specifies the maximum number of messages issued by the solver warning that t + h = t on the next internal step
-    // default value is 10. A negative value for mxhnil indicates that no warning messages should be issued 
-    CVodeSetMaxHnilWarns(traj.cvode_mem, -1);
+    solver->temp_qp = create_array(dimension);
+    get_qp_from_ms(traj->ms, &solver->temp_qp);
+    memcpy(N_VGetArrayPointer(solver->y), solver->temp_qp.data, dimension * sizeof(double));
 
-    flag = CVodeSetUserData(traj.cvode_mem, (void*) ms);
-    if (flag < 0) {
-        fprintf(stderr, "SUNDIALS ERROR: CVodeSetUserData -- unrecoverable error\n");
-        exit(1);
+    solver->ic = make_vector(dim);
+    for (size_t i = 0; i < dimension; ++i) {
+        NV_Ith_S(solver->ic, i) = solver->temp_qp.data[i];
     }
 
+    check_cvode_status(CVodeInit(solver->cvode_mem, rhs, time, solver->y), "CVodeInit");
+    solver->A = SUNDenseMatrix(dim, dim);
+    assert(solver->A != NULL);
+    solver->LS = SUNDenseLinearSolver(solver->y, solver->A);
+    assert(solver->LS != NULL);
+    check_cvode_status(CVDlsSetLinearSolver(solver->cvode_mem, solver->LS, solver->A),
+                       "CVDlsSetLinearSolver");
+
+    set_solver_tolerance(solver, traj->reltol);
+    CVodeSetMaxNumSteps(solver->cvode_mem, traj->mxsteps);
+    CVodeSetMaxHnilWarns(solver->cvode_mem, -1);
+    check_cvode_status(CVodeSetUserData(solver->cvode_mem, traj->ms), "CVodeSetUserData");
+
+    solver->next = traj->solvers;
+    traj->solvers = solver;
+    use_trajectory_solver(traj, solver);
+}
+
+/** @brief Select a previously allocated solver with the requested canonical dimension. */
+static bool use_cached_solver(Trajectory *traj, size_t dimension) {
+    for (const TrajectorySolver *solver = traj->solvers; solver; solver = solver->next) {
+        if (solver->dimension == dimension) {
+            use_trajectory_solver(traj, solver);
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief Initialize the trajectory state for a solver selected on first reset.
+ *
+ * The caller installs the canonical phase point before calling
+ * reset_trajectory_from_system at the start of integration.
+ */
+Trajectory init_trajectory_state(MoleculeSystem *ms, double reltol) {
+    return (Trajectory){.ms = ms,
+                        .mxsteps = 50000,
+                        .reltol = reltol,
+                        .stop_time = INFINITY,
+                        .check_energy_conservation = true};
+}
+
+/** @brief Apply the native pair projection to the configured reference monomer. */
+static bool project_pair_rotor(MoleculeSystem *ms) {
+    assert(!ms->m2.apply_requantization);
+    return monomer_apply_requantization(&ms->m1);
+}
+
+/** @brief Create a native pair trajectory and initialize its solver at time zero. */
+Trajectory init_trajectory(MoleculeSystem *ms, double reltol) {
+    Trajectory traj = init_trajectory_state(ms, reltol);
+    traj.project_step = project_pair_rotor;
+    add_trajectory_solver(&traj, ms->QP_SIZE, 0.);
     return traj;
 }
 
-void free_trajectory(Trajectory *traj)
-/** 
- * @brief @ref free_trajectory
- */ 
-{
-    N_VDestroy(traj->y);
-    N_VDestroy(traj->abstol);
-    N_VDestroy(traj->ic);
-
-    SUNLinSolFree(traj->LS);
-    SUNMatDestroy(traj->A);
-
-    CVodeFree(&traj->cvode_mem);
-    free_array(&traj->temp_qp);
-}
-
-bool trajectory_apply_requantization(Trajectory *traj)
-{
-    assert(!traj->ms->m2.apply_requantization);
-
-    if (traj->ms->m1.apply_requantization) {
-        if (traj->ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) {
-            double j[3];
-            Monomer *m = &traj->ms->m1;
-
-            j_monomer(m, j);
-            double jl   = sqrt(j[0]*j[0] + j[1]*j[1] + j[2]*j[2]);
-            double jreq = find_closest_integer(jl);
-            double scaling_factor = 0.0;
-            if (jl > 1e-15) {
-                scaling_factor = jreq / jl; 
-            }
-
-            m->qp[IPPHI]   *= scaling_factor;
-            m->qp[IPTHETA] *= scaling_factor;
-            
-            //printf("jl = %lf => jreq = %lf, scaling_factor = %lf\n", jl, jreq, scaling_factor); 
-        } else if (traj->ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER) {
-            double j[3];
-            Monomer *m = &traj->ms->m1;
-
-            j_monomer(m, j);
-            double jl   = sqrt(j[0]*j[0] + j[1]*j[1] + j[2]*j[2]);
-            double jreq = find_closest_half_integer(jl);
-
-            double scaling_factor = 0.0;
-            if (jl > 1e-15) {
-                scaling_factor = jreq / jl; 
-            }
-
-            m->qp[IPPHI]   *= scaling_factor;
-            m->qp[IPTHETA] *= scaling_factor;
-        }
-
-        get_qp_from_ms(traj->ms, &traj->temp_qp);
-        memcpy(N_VGetArrayPointer(traj->y), traj->temp_qp.data, traj->ms->QP_SIZE * sizeof(double));
-
-        return true;
+/**
+ * @brief Select a solver for the current state and reload its canonical phase point.
+ *
+ * The canonical dimension can change. CVODE is initialized the first time
+ * a dimension is used and reinitialized from the present state on later visits.
+ * @param[in] time Restart time in atomic units.
+ * @return CVODE's restart status.
+ */
+int reset_trajectory_from_system(Trajectory *traj, double time) {
+    const size_t dimension = molecule_system_qp_size(traj->ms);
+    if ((traj->cvode_mem == NULL || dimension != traj->DIM) &&
+        !use_cached_solver(traj, dimension)) {
+        add_trajectory_solver(traj, dimension, time);
+        return CV_SUCCESS;
     }
 
-    return false; 
+    Array state = {.data = N_VGetArrayPointer(traj->y), .n = traj->DIM};
+    get_qp_from_ms(traj->ms, &state);
+    return CVodeReInit(traj->cvode_mem, time, traj->y);
 }
 
-void trajectory_reinit(Trajectory *traj) 
-/** 
- * @brief @ref free_trajectory
- */ 
-{
+/** @brief Release all CVODE solver instances owned by the trajectory. */
+void free_trajectory(Trajectory *traj) {
+    while (traj->solvers) {
+        TrajectorySolver *solver = traj->solvers;
+        traj->solvers = solver->next;
+        CVodeFree(&solver->cvode_mem);
+        SUNLinSolFree(solver->LS);
+        SUNMatDestroy(solver->A);
+        N_VDestroy(solver->y);
+        N_VDestroy(solver->abstol);
+        N_VDestroy(solver->ic);
+        free_array(&solver->temp_qp);
+        free(solver);
+    }
+    *traj = (Trajectory){0};
+}
+
+/** @brief Project a configured linear monomer onto its angular momentum lattice. */
+bool monomer_apply_requantization(Monomer *m) {
+    if (!m->apply_requantization) return false;
+    if (m->t == LINEAR_MOLECULE_REQ_INTEGER || m->t == LINEAR_MOLECULE_REQ_HALFINTEGER) {
+        double j[3];
+        j_monomer(m, j);
+        double length = sqrt(j[0] * j[0] + j[1] * j[1] + j[2] * j[2]);
+        double nearest = m->t == LINEAR_MOLECULE_REQ_INTEGER ? find_closest_integer(length)
+                                                             : find_closest_half_integer(length);
+        double scale = length > 1e-15 ? nearest / length : 0.;
+        m->qp[IPPHI] *= scale;
+        m->qp[IPTHETA] *= scale;
+    }
+    return true;
+}
+
+/** @brief Project the reference rotor and synchronize the native pair solver state. */
+bool trajectory_apply_requantization(Trajectory *traj) {
+    if (!project_pair_rotor(traj->ms)) {
+        return false;
+    }
+
+    get_qp_from_ms(traj->ms, &traj->temp_qp);
+    memcpy(N_VGetArrayPointer(traj->y), traj->temp_qp.data, traj->DIM * sizeof(double));
+    return true;
+}
+
+/** @brief Restart the current solver at time zero with its current state. */
+void trajectory_reinit(Trajectory *traj) {
     CVodeReInit(traj->cvode_mem, 0.0, traj->y);
 }
 
-int make_step(Trajectory *traj, double tout, double *t)
-/** 
- * @brief @ref make_step
- * Invokes the main function of CVode and, if enabled, applies requantization to the monomers' angular momenta.  When the `apply_requantization` flag within the 
- * @ref MoleculeSystem is set, * the momenta in `qp` are rescaled to adjust the angular momentum to the nearest half-integer or integer, according to the 
- * requantization rule which is represented within the Monomer type. Subsequently, the function synchronizes the internal trajectory phase-space vector 
- * with the @ref MoleculeSystem's phase-space vector, and reinitializes the state of CVode to reset its state since a sudden change of phase-point has occured.
- */ 
-{
-    int flag = CVode(traj->cvode_mem, tout, traj->y, t, CV_NORMAL);
-    
-    // 21.12.2024 NOTE: 
-    // We copy the "N_Vector y" from "Trajectory" into "MoleculeSystem" on each call of rhs.
-    // However after "rhs" has been executed, CVode advances the dynamic variables, therefore we 
-    // need to update the phase-point in MoleculeSystem once CVode function completes  
-    put_qp_into_ms(traj->ms, (Array){.data = N_VGetArrayPointer(traj->y), .n = traj->ms->QP_SIZE});
+/**
+ * @brief Advance the configured CVODE trajectory and copy out its phase point.
+ *
+ * Restart the solver if the configured step projection changes the state.
+ * @param[in] tout Requested time in atomic units.
+ * @param[out] t Returned time in atomic units.
+ * @return CVODE's step status or a restart error.
+ */
+int make_step(Trajectory *traj, double tout, double *t) {
+    if (!traj->cvode_mem) {
+        return CV_MEM_NULL;
+    }
 
-    if (trajectory_apply_requantization(traj)) {
-        CVodeReInit(traj->cvode_mem, *t, traj->y);
+    if (isfinite(traj->stop_time)) {
+        const int status = CVodeSetStopTime(traj->cvode_mem, traj->stop_time);
+        if (status < 0) return status;
+    }
+
+    const int status = CVode(traj->cvode_mem, tout, traj->y, t, CV_NORMAL);
+
+    /* The RHS can leave the phase point at an internal solver stage. */
+    put_qp_into_ms(traj->ms, (Array){.data = N_VGetArrayPointer(traj->y), .n = traj->DIM});
+
+    if (traj->project_step && traj->project_step(traj->ms)) {
+        const int restart_status = reset_trajectory_from_system(traj, *t);
+        if (status >= 0 && restart_status < 0) return restart_status;
     }
 
     if (traj->check_energy_conservation) {
         traj->E_last = Hamiltonian(traj->ms);
-
-        double abserr = fabs(traj->E_last - traj->E0);
+        const double abserr = fabs(traj->E_last - traj->E0);
         if (abserr > TOLERANCE_FACTOR * traj->reltol) {
-            printf("WARNING: the change of energy (%.5e) during trajectory propagation exceeded desired tolerance (%.5e)\n",
-                    abserr, traj->reltol);
+            printf("WARNING: the change of energy (%.5e) during trajectory propagation "
+                   "exceeded desired tolerance (%.5e)\n",
+                   abserr, traj->reltol);
+
             printf("The starting initial condition is: ");
             for (size_t i = 0; i < traj->DIM; ++i) {
                 printf("%.10e ", NV_Ith_S(traj->ic, i));
-            } 
+            }
             printf("\n");
-        } 
+        }
     }
 
-    if (flag >= 0 && traj->step_observer != NULL) {
+    if (status >= 0 && traj->step_observer != NULL) {
         traj->step_observer(traj, *t, traj->step_observer_data);
     }
 
-    return flag;
+    return status;
 }
 
-void trajectory_set_step_observer(
-    Trajectory *traj,
-    void (*observer)(const Trajectory *traj, double t, void *user_data),
-    void *user_data)
-/** Install or clear a read-only observer called after each successful propagation step. */
-{
+/** @brief Set a read-only observer of successful steps returned by @ref make_step. */
+void trajectory_set_step_observer(Trajectory *traj,
+                                  void (*observer)(const Trajectory *traj, double t,
+                                                   void *user_data),
+                                  void *user_data) {
     assert(traj != NULL);
     traj->step_observer = observer;
     traj->step_observer_data = user_data;
 }
 
-void set_initial_condition(Trajectory *traj, Array qp)
-/** 
- * @brief @ref set_initial_condition
- */ 
-{
+/** @brief Load the pair phase point at time zero and record its initial energy. */
+void set_initial_condition(Trajectory *traj, Array qp) {
+    assert(qp.n == traj->DIM);
     memcpy(N_VGetArrayPointer(traj->y), qp.data, qp.n * sizeof(double));
     CVodeReInit(traj->cvode_mem, 0.0, traj->y);
-    
-    assert(qp.n == traj->DIM); 
+
     for (size_t i = 0; i < qp.n; ++i) {
         NV_Ith_S(traj->ic, i) = qp.data[i];
-    } 
-    
-    put_qp_into_ms(traj->ms, (Array){.data = N_VGetArrayPointer(traj->y), .n = traj->ms->QP_SIZE});
+    }
+
+    put_qp_into_ms(traj->ms, (Array){.data = N_VGetArrayPointer(traj->y), .n = traj->DIM});
     traj->E0 = Hamiltonian(traj->ms);
 }
 
-N_Vector make_vector(int size) 
-/** 
- * @brief @ref make_vector
- */ 
-{
+/** @brief Allocate a serial SUNDIALS vector with the given canonical dimension. */
+N_Vector make_vector(int size) {
     N_Vector nv = N_VNew_Serial(size);
-    assert(nv != NULL); 
+    assert(nv != NULL);
 
     return nv;
 }
 
-
-void set_tolerance(Trajectory *traj, double tolerance) 
-/** 
- * @brief @ref set_tolerance
- */ 
-{
+/** @brief Update the tolerance for current and future solver dimensions. */
+void set_tolerance(Trajectory *traj, double tolerance) {
     traj->reltol = tolerance;
-    for (size_t k = 0; k < traj->DIM; ++k) { 
-        NV_Ith_S(traj->abstol, k) = tolerance; 
-    }
-
-    // specify the scalar relative tolerance and vector absolute tolerances
-    int flag = CVodeSVtolerances(traj->cvode_mem, traj->reltol, traj->abstol);
-    if (flag < 0) {
-        fprintf(stderr, "ERROR: CVodeSVtolerances -- unrecoverable error\n"); 
-        exit(1);
+    for (TrajectorySolver *solver = traj->solvers; solver; solver = solver->next) {
+        set_solver_tolerance(solver, traj->reltol);
     }
 }
 
-void reinit_trajectory(Trajectory *traj, double t) 
-{
+/** @brief Restart the current CVODE solver at the supplied time in atomic units. */
+void reinit_trajectory(Trajectory *traj, double t) {
     CVodeReInit(traj->cvode_mem, t, traj->y);
 }
 
 /*
- *  Copyright (C) 2026 A.Finenko & D.Chistikov 
+ *  Copyright (C) 2026 A.Finenko & D.Chistikov
  *  Distributed under the GNU General Public License, version 3
  *
  * This program is free software: you can redistribute it and/or modify
@@ -267,4 +311,4 @@ void reinit_trajectory(Trajectory *traj, double t)
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
- */       
+ */

@@ -79,8 +79,13 @@ build/hep_hawaii.o: src/hep_hawaii.cpp | build
 build/array.o: src/array.c | build
 	$(CC) -std=c99 $(FLAGS) $(INC) -c -MD $< -o $@ 
 
+TRAJECTORY_OBJECTS := build/trajectory.o build/rotor_atom_orbits.o
+
 build/trajectory.o: src/trajectory.c | build
-	$(CC) -std=c99 $(FLAGS) $(INC) -c -MD $< -o $@ 
+	$(CC) -std=c99 $(FLAGS) $(INC) -c -MD $< -o $@
+
+build/rotor_atom_orbits.o: src/rotor_atom_orbits.c | build
+	$(CC) $(FLAGS) $(INC) -c -MMD -MP $< -o $@
 
 build/mtwist.o: thirdparty/mtwist.c | build
 	$(CC) $(FLAGS) -c -MD $< -o $@ 
@@ -174,6 +179,19 @@ build/potv_d.o: ./PES-IDS/potv_d.f03 | build
 
 build/potv.so: ./PES-IDS/potv.cpp build/potv.o build/potv_d.o build/angles_handler.o
 	$(CXX) $(INC_EIGEN) -shared -fPIC -I ./ -I./src/ -o $@ $^
+
+# Reproduce the optimized CO-Ar campaign library with separate Fortran objects.
+COAR_PES_OPT := -flto -fno-semantic-interposition -march=native -ffp-contract=off -fno-fast-math
+build/potv_lto.o: ./PES-IDS/potv.f Makefile $(wildcard Makefile.config) | build
+	$(F) -O3 $(COAR_PES_OPT) -fprotect-parens -c -fPIC $< -o $@
+
+build/potv_d_lto.o: ./PES-IDS/potv_d.f03 Makefile $(wildcard Makefile.config) | build
+	$(F) -O3 $(COAR_PES_OPT) -fprotect-parens -c -fPIC $< -o $@
+
+build/potv_coar_cached.so: ./PES-IDS/potv.cpp build/potv_lto.o build/potv_d_lto.o build/angles_handler.o \
+                          ./PES-IDS/coar_pes.map Makefile $(wildcard Makefile.config)
+	$(CXX) -O2 $(COAR_PES_OPT) -Wl,--version-script=PES-IDS/coar_pes.map $(INC_EIGEN) -shared -fPIC \
+		-DCOAR_CACHE_GRADIENT -I./ -I./src/ -o $@ $(filter %.cpp %.o,$^)
 
 build/ind_dipole_coar.so: ./PES-IDS/dipole_coar.cpp build/angles_handler.o 
 	$(CXX) $(FLAGS) -shared -DDIPOLE_COAR_IMPLEMENTATION -I ./ -I ./src/ -fPIC $(INC_EIGEN) -o $@ $^ -lm
@@ -410,8 +428,13 @@ build/ai_ids_ch4_co2.so: ./build/ai_ids_ch4_co2.o ./build/ai_ids_ch4_co2_lib.o .
 	$(CC) -shared -o $@ $^ -lm
 ###########################################################
 
-OBJ     := build/hawaii.o build/mtwist.o build/angles_handler.o build/array.o build/trajectory.o
-MPI_OBJ := build/mpi_hawaii.o build/nmz_flux.o build/nmz_response.o build/mtwist.o build/angles_handler.o build/array.o build/trajectory.o build/hep_hawaii.o
+MINI_MD_SOURCES := src/mini_md_bath.c src/mini_md_reservoir.c src/mini_md_trace.c
+MINI_MD_OBJECTS := $(patsubst src/%.c,build/mini-md/%.o,$(MINI_MD_SOURCES))
+FILE_SHA256_OBJ := build/file_sha256.o
+HAWAII_MPI_LIBS := -lm $(LIB_SUNDIALS) $(LIB_GSL) -ldl
+
+OBJ     := build/hawaii.o build/mtwist.o build/angles_handler.o build/array.o $(TRAJECTORY_OBJECTS)
+MPI_OBJ := build/mpi_hawaii.o build/nmz_flux.o build/nmz_response.o build/mtwist.o build/angles_handler.o build/array.o $(TRAJECTORY_OBJECTS) build/hep_hawaii.o $(MINI_MD_OBJECTS) $(FILE_SHA256_OBJ)
 CO2_AR  := build/ai_pes_co2_ar.o build/ai_ids_co2_ar.o build/ai_pes_co2ar_lib.o build/ai_ids_co2ar_lib.o
 N2_AR_ISO  := build/n2_ar_pot_iso.o build/n2_ar_pot_iso_der.o build/cnpy.o -lz  build/ai_ids_n2_ar_pip_nn.o \
 		   build/c_basis_2_2_1_3_purify.o build/c_basis_2_1_1_1_3_purify.o build/c_basis_1_1_2_1_3_purify.o
@@ -436,16 +459,16 @@ examples/phase_space_integration_co2_ar.exe: examples/phase_space_integration_co
 	$(CXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++  
 
 examples/phase_space_integration_he_ar.exe: examples/phase_space_integration_he_ar.cpp build/hep_hawaii.o $(MPI_OBJ) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++  
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS) -lstdc++
 
 examples/mpi_phase_space_integration_co2_ar.exe: examples/mpi_phase_space_integration_co2_ar.cpp $(MPI_OBJ) build/hep_hawaii.o $(CO2_AR)  
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++  
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS) -lstdc++
 
 examples/mpi_phase_space_integration_n2_ar.exe: examples/mpi_phase_space_integration_n2_ar.cpp $(MPI_OBJ) build/hep_hawaii.o $(N2_AR)  
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++  
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS) -lstdc++
 
 examples/mpi_phase_space_integration_ch4_co2.exe: examples/mpi_phase_space_integration_ch4_co2.cpp $(MPI_OBJ) build/hep_hawaii.o $(CH4_CO2)  
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++  
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS) -lstdc++
 
 examples/trajectory_co2_ar.exe: examples/trajectory_co2_ar.cpp build/trajectory.o $(OBJ) $(CO2_AR) 
 	$(CXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++  
@@ -463,83 +486,91 @@ examples/trajectory_ch4_co2.exe: examples/trajectory_ch4_co2.cpp build/trajector
 	$(CXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++  
 
 examples/correlation_co2_ar.exe: examples/correlation_co2_ar.cpp build/trajectory.o $(MPI_OBJ) $(CO2_AR) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS)
 
 examples/correlation_n2_ar_iso.exe: examples/correlation_n2_ar_iso.cpp build/trajectory.o $(MPI_OBJ) $(N2_AR_ISO) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS)
 
 examples/correlation_n2_ar.exe: examples/correlation_n2_ar.cpp build/trajectory.o $(MPI_OBJ) $(N2_AR) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS)
 
 examples/correlation_array_n2_ar.exe: examples/correlation_array_n2_ar.cpp build/trajectory.o $(MPI_OBJ) $(N2_AR)
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS)
 
 examples/correlation_array_co2_ar.exe: examples/correlation_array_co2_ar.cpp build/trajectory.o $(MPI_OBJ) $(CO2_AR)
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS)
 
 examples/prmu_calculation_co2_ar.exe: examples/prmu_calculation_co2_ar.cpp build/trajectory.o $(MPI_OBJ) $(CO2_AR) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS)
 
 examples/fftrump.exe: examples/fftrump.cpp build/loess.o $(OBJ) 
 	$(CXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm -lstdc++ $(LIB_SUNDIALS) $(LIB_GSL) 
 
 examples/correlation_co_ar.exe: examples/correlation_co_ar.cpp build/trajectory.o $(MPI_OBJ) $(CO_AR) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++ -lgfortran 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS) -lstdc++ -lgfortran
 			
 examples/prmu_calculation_co_ar_requantized.exe: examples/prmu_calculation_co_ar_requantized.cpp build/trajectory.o $(MPI_OBJ) $(CO_AR) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++ -lgfortran 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS) -lstdc++ -lgfortran
 
 examples/prmu_calculation_h2_ar_requantized.exe: examples/prmu_calculation_h2_ar_requantized.cpp build/trajectory.o $(MPI_OBJ) $(H2_AR) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++ -lgfortran 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS) -lstdc++ -lgfortran
 
 examples/prmu_calculation_d2_ar_requantized.exe: examples/prmu_calculation_d2_ar_requantized.cpp build/trajectory.o $(MPI_OBJ) $(H2_AR) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++ -lgfortran 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS) -lstdc++ -lgfortran
 
 examples/prmu_calculation_line_test.exe: examples/prmu_calculation_line_test.cpp build/trajectory.o $(MPI_OBJ)
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++ -lgfortran 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS) -lstdc++ -lgfortran
 
 examples/correlation_ch4_co2.exe: examples/correlation_ch4_co2.cpp build/trajectory.o $(MPI_OBJ) $(CH4_CO2) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS)
 
 examples/correlation_array_ch4_co2.exe: examples/correlation_array_ch4_co2.cpp build/trajectory.o $(MPI_OBJ) $(CH4_CO2)
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS)
 
 examples/correlation_he_ar.exe: examples/correlation_he_ar.cpp build/trajectory.o $(MPI_OBJ) 
-	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ -lm $(LIB_SUNDIALS) $(LIB_GSL) -lstdc++ -lgfortran 
+	$(MPICXX) $(FLAGS) $(INC) -I./ -I./PES-IDS/ $^ -o $@ $(HAWAII_MPI_LIBS) -lstdc++ -lgfortran
 
-examples/test_sb.exe: examples/test_sb.c build/hawaii.o build/mtwist.o build/array.o build/trajectory.o
+examples/test_sb.exe: examples/test_sb.c build/hawaii.o build/mtwist.o build/array.o $(TRAJECTORY_OBJECTS)
 	$(CC) $(FLAGS) $(INC) -I./ $^ -o $@ -lm $(LIB_GSL) $(LIB_SUNDIALS)
 
-examples/test_loess.exe: examples/test_loess.cpp build/hawaii.o build/mtwist.o build/array.o build/trajectory.o build/loess.o
+examples/test_loess.exe: examples/test_loess.cpp build/hawaii.o build/mtwist.o build/array.o $(TRAJECTORY_OBJECTS) build/loess.o
 	$(CC) $(FLAGS) $(INC) -I./ $^ -o $@ -lm $(LIB_GSL) $(LIB_SUNDIALS) -lstdc++
 
-examples/test_fft.exe: examples/test_fft.c build/hawaii.o build/mtwist.o build/array.o build/trajectory.o build/loess.o
+examples/test_fft.exe: examples/test_fft.c build/hawaii.o build/mtwist.o build/array.o $(TRAJECTORY_OBJECTS) build/loess.o
 	$(CC) $(FLAGS) $(INC) -I./ $^ -o $@ -lm $(LIB_GSL) $(LIB_SUNDIALS) -lstdc++
 
 GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 NMZ_SOURCE_SHA := $(shell cat src/nmz.h src/nmz_flux.c src/nmz_response.c src/hawaii.c src/driver.c | sha256sum | cut -d' ' -f1)
 GIT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
 
-driver.exe: src/driver.c build/mpi_hawaii.o build/nmz_flux.o build/nmz_response.o build/mtwist.o build/trajectory.o build/array.o build/angles_handler.o build/hep_hawaii.o build/loess.o
+driver.exe: src/driver.c build/mpi_hawaii.o build/nmz_flux.o build/nmz_response.o build/mtwist.o $(TRAJECTORY_OBJECTS) build/array.o build/angles_handler.o build/hep_hawaii.o build/loess.o $(MINI_MD_OBJECTS) $(FILE_SHA256_OBJ)
 	$(MPICC) -Wall -Wextra -ggdb $(CPPFLAGS) $(INC) -MMD -MP -MF build/driver.d -MT $@ -DGIT_COMMIT='"$(GIT_COMMIT)"' -DGIT_BRANCH='"$(GIT_BRANCH)"' -DNMZ_SOURCE_SHA='"$(NMZ_SOURCE_SHA)"' $< $(filter %.o,$^) -o $@ $(LDFLAGS) -lm $(LIB_GSL) $(LIB_SUNDIALS) -lstdc++ -ldl -lpthread # -lasan
 
 d4b.exe: d4b.c $(OBJ)
 	$(CC) $(FLAGS) $(INC) $^ -o $@ $(LIBS) #-lasan 
 
 
-build:
+build build/mini-md:
 	mkdir -p $@
 
 # Build configuration changes invalidate the shared engine objects as well.
-build/hawaii.o build/mpi_hawaii.o build/nmz_flux.o build/nmz_response.o build/mtwist.o build/trajectory.o build/array.o \
-build/angles_handler.o build/hep_hawaii.o build/loess.o driver.exe: Makefile $(wildcard Makefile.config)
+build/hawaii.o build/mpi_hawaii.o build/nmz_flux.o build/nmz_response.o build/mtwist.o $(TRAJECTORY_OBJECTS) build/array.o \
+build/angles_handler.o build/hep_hawaii.o build/loess.o $(MINI_MD_OBJECTS) $(FILE_SHA256_OBJ) driver.exe: Makefile $(wildcard Makefile.config)
+
+NMZ_PAIR_OBJ := build/hawaii.o $(TRAJECTORY_OBJECTS) build/array.o build/mtwist.o build/nmz_flux.o build/loess.o
 
 include PES-IDS/h2ar-isotropic/Makefile
 include tests/support/Makefile
-include $(wildcard build/*.d)
+include $(wildcard build/*.d build/mini-md/*.d)
 
 build/nmz_flux.o: src/nmz_flux.c src/nmz.h | build
 	$(CC) $(FLAGS) -std=c11 -c -MMD $< -o $@
 
 build/nmz_response.o: src/nmz_response.c src/nmz.h | build
 	$(CC) $(FLAGS) -std=c11 -c -MMD $< -o $@
+
+$(MINI_MD_OBJECTS): build/mini-md/%.o: src/%.c | build/mini-md
+	$(CC) $(FLAGS) $(INC) -c -MMD -MP $< -o $@
+
+build/file_sha256.o: src/file_sha256.c | build
+	$(CC) $(FLAGS) $(INC) -c -MMD -MP $< -o $@

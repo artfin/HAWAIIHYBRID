@@ -44,13 +44,31 @@ extern "C" int test_nmz_driver(int,char **) {
             require(bool(row>>e>>i>>j>>ar>>ai>>br>>bi>>rms),"Malformed memory row");
             if(e==0&&i==j&&i>0)require(std::hypot(br,bi)<1e-5,"Free engine trajectory manufactured a significant collision rate/shift");
         }
-        write(dir/"process.conf","&INPUT\nCALCULATION_TYPE = PROCESSING\nPROJECT_NAME = \"output\"\n&END\n"+processing);
-        require(process({(root/"driver.exe").string(),(dir/"process.conf").string()},dir,dir/"reuse.log")==0,"NMZ processing-only failed");
-        require(read(dir/"output/spectrum.txt")==spectrum&&read(dir/"output/memory.txt")==memory,"Processing reuse differs");
-        std::string invalid="&INPUT\nCALCULATION_TYPE = PROCESSING\n&END\n&PROCESSING\nREAD_NMZ(\"output/connected.nmz\")\nDUP()\n&END\n";
-        write(dir/"invalid.conf",invalid);require(process({(root/"driver.exe").string(),(dir/"invalid.conf").string()},dir,dir/"invalid.log")!=0,"Generic DUP accepted an NMZ object");
-        require(read(dir/"invalid.log").find("does not support NMZ")!=std::string::npos,"Missing type diagnostic");
-        write(dir/"bad.nmz","HAWAII_NMZ 99 bad\n");replace(invalid,"output/connected.nmz","bad.nmz");write(dir/"invalid.conf",invalid);require(process({(root/"driver.exe").string(),(dir/"invalid.conf").string()},dir,dir/"bad.log")!=0,"Malformed NMZ file accepted");
+        const auto process_input = dir / "process.conf";
+        const auto invalid_input = dir / "invalid.conf";
+        write(process_input,
+              "&INPUT\nCALCULATION_TYPE = PROCESSING\nPROJECT_NAME = \"output\"\n&END\n" +
+                  processing);
+        require(process(mpi_command(root, 1, {process_input.string()}), dir, dir / "reuse.log") ==
+                    0,
+                "NMZ processing-only failed");
+        require(read(dir / "output/spectrum.txt") == spectrum &&
+                    read(dir / "output/memory.txt") == memory,
+                "Processing reuse differs");
+        std::string invalid = "&INPUT\nCALCULATION_TYPE = PROCESSING\n&END\n&PROCESSING\n"
+                              "READ_NMZ(\"output/connected.nmz\")\nDUP()\n&END\n";
+        write(invalid_input, invalid);
+        require(process(mpi_command(root, 1, {invalid_input.string()}), dir, dir / "invalid.log") !=
+                    0,
+                "Generic DUP accepted an NMZ object");
+        require(read(dir / "invalid.log").find("does not support NMZ") != std::string::npos,
+                "Missing type diagnostic");
+
+        write(dir / "bad.nmz", "HAWAII_NMZ 99 bad\n");
+        replace(invalid, "output/connected.nmz", "bad.nmz");
+        write(invalid_input, invalid);
+        require(process(mpi_command(root, 1, {invalid_input.string()}), dir, dir / "bad.log") != 0,
+                "Malformed NMZ file accepted");
     }
     auto dir=work/"unresolved";fs::create_directory(dir);std::string incomplete=base;replace(incomplete,"MAXTRAJECTORYLENGTH = 65536","MAXTRAJECTORYLENGTH = 2");write(dir/"input.conf",incomplete+processing);
     require(mpi(root,dir,2)!=0,"Unresolved trajectories accepted");require(read(dir/"run.log").find("attempts=7 successful=0 failed=0 unresolved=7")!=std::string::npos,"Unresolved attempts were resampled/lost");require(fs::exists(dir/"output/connected.nmz"),"Unresolved diagnostics not saved");require(!fs::exists(dir/"output/spectrum.txt"),"Incomplete ensemble produced a spectrum");

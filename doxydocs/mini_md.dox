@@ -1,0 +1,108 @@
+/**
+ * @page mini_md Mini-MD of a linear rotor in an atomic bath
+ *
+ * Use `CALCULATION_TYPE = ROTOR_BATH_DYNAMICS` with a
+ * `LINEAR_MOLECULE_REQ_INTEGER` and an `ATOM` to write one continuous
+ * laboratory-frame dipole trace. The conditional reservoir uses the current
+ * gas-frame velocity of the rotor. Several atoms can be active concurrently.
+ * The driver example is `example_configs/rotor-bath-coar-297K-trace.conf`.
+ * The correlation is computed offline using scalar products of the Cartesian
+ * dipoles at pairs of times and averaging over their time origins.
+ *
+ * @section mini_md_initial_state Initial phase point
+ *
+ * The driver dispatches this mode to @ref run_rotor_bath_dynamics in
+ * `src/hawaii.c`. The bath starts with no active atoms. It draws an isotropic
+ * rotor axis and a uniform
+ * angular-momentum direction in the perpendicular plane at magnitude
+ * `INITIAL_J`. The shared linear-rotor angle and momentum transformations
+ * assemble the phase point once. The initial laboratory
+ * velocity of the molecule is a Maxwell draw, and incoming atoms are drawn
+ * from the boundary flux when their arrival clock fires. The first arrival
+ * initializes CVODE with the active pair and the common @ref rhs.
+ * @ref MiniMdBath owns the centre-of-mass velocity, energy balance, and
+ * escape workspace. Its @ref Trajectory caches CVODE solvers by canonical
+ * dimension and reloads the phase point when an atom enters or leaves.
+ *
+ * The rotor, laboratory velocities and arrival clocks draw from the
+ * repository's mtwist MT19937 stream. Molecular-system setup initializes the
+ * stream once, after the seed has been resolved and before dispatch. The trace
+ * sidecar identifies the stream and seed.
+ *
+ * In @ref run_rotor_bath_dynamics, each grid point advances the active system
+ * and processes escapes, then samples and records the dipole.
+ * The reservoir inserts arrivals after that sample. @ref mini_md_advance_bath
+ * rotates a free rotor analytically or calls @ref make_step with the selected
+ * CVODE solver and a time bound. The rotor-bath step records the energy drift
+ * before applying the angular-momentum and inertia update. The propagation,
+ * escape criteria, and energy balance are in src/mini_md_bath.c.
+ * The arrival clock and velocity sampling are in src/mini_md_reservoir.c.
+ *
+ * The bath evaluates torque and escape gradients at the accepted phase point.
+ *
+ * @section mini_md_dipole Permanent-dipole contract
+ *
+ * Select a single `SO_DIPOLE` library implementing
+ * `void dipole_lab(double *q, double out[3])`. For mini-MD the dipole is a
+ * function of the rotor's laboratory azimuth and polar angles in radians,
+ * supplied in `q[3]` and `q[4]`. The callback treats `q` as read-only and
+ * returns the three real Cartesian laboratory components in \f$e a_0\f$.
+ * Its result must be independent of `q[0..2]` (pair azimuth, polar angle and
+ * distance) and of the number of active atoms. Those coordinates may describe
+ * an inactive orbit during free rotation. The same callback is evaluated when
+ * no atoms are active and when several atoms are active.
+ *
+ * `build/perm_dipole_coar.so` implements
+ * \f$\boldsymbol{\mu}_{\mathrm{lab}}=\mu_{\mathrm{CO}}\hat{\mathbf u}(\phi,\theta)\f$.
+ * Collisions enter the permanent-dipole autocorrelation through the rotor
+ * dynamics. Pair-dependent induced dipoles and complex projections are outside
+ * this readout contract. The required input dependence is a property of the
+ * selected library.
+ *
+ * @section mini_md_trace_format Trace and metadata
+ *
+ * `CF_FILENAME` names the binary trace. The driver appends `.json` to that
+ * resolved output path, so `stationary.bin` has sidecar `stationary.bin.json`.
+ * The trace stores nine native-byte-order IEEE binary64 values per record.
+ * The order is angular-momentum magnitude in \f$\hbar\f$, active atom count,
+ * count inside the entry radius, then \f$\mu_x,0,\mu_y,0,\mu_z,0\f$. Record zero
+ * is at time zero. The time between consecutive records is `SAMPLING_TIME` in
+ * atomic time units.
+ *
+ * Sidecar schema version 1 contains these groups.
+ *
+ * - `trace` identifies the file, SHA-256, byte order, row layout and units,
+ *   record count, and grid and recording intervals.
+ * - `dynamics` specifies the RNG and seed, initial carrier and inertias,
+ *   distortion, torque settings, and CVODE tolerance.
+ * - `reservoir` specifies the inflow, temperature, pressure, masses and radii,
+ *   arrival counts, entrance fingerprint, integrated arrival intensity, and
+ *   molecule kinetic temperature. Undefined
+ *   first-arrival or kinetic-temperature values are represented as JSON null.
+ * - `energy` describes the balance below.
+ * - `provenance` records the @ref DriverRunIdentity supplied by the driver.
+ *   It includes the Git identifier, driver SHA-256, and paths and SHA-256 for
+ *   the input file and loaded potential and primary dipole libraries.
+ *
+ * The trace producer uses the `sha256sum` utility already used by the build.
+ * It publishes the sidecar by renaming a temporary file in the output directory
+ * after successfully closing the trace. A retry invalidates any prior sidecar
+ * before overwriting the binary. Offline readers can verify the record count
+ * and SHA-256 before consuming a completed trace pair.
+ *
+ * @section mini_md_energy Open-bath energy diagnostics
+ *
+ * Energies are in Hartree in the centre-of-mass frame of the active set
+ * (`active_com`). `drift` sums energy changes during continuous propagation.
+ * `max_segment_drift` measures the largest absolute accumulated drift within
+ * an interval of fixed composition. `entry_change`, `exit_change`, and
+ * `projection_change` are signed increments recorded at discrete events.
+ * `max_projection_change` is the largest absolute increment from an individual
+ * projection. Entry and exit changes include the change of centre-of-mass
+ * frame. The residual closes the balance
+ * \f[
+ * H_{\rm final}-H_{\rm initial} = \Delta H_{\rm drift}+\Delta H_{\rm entry}
+ *     +\Delta H_{\rm exit}+\Delta H_{\rm projection}+\mathrm{residual}.
+ * \f]
+ * The same balance is available in the `STATIONARY_ENERGY` log line.
+ */

@@ -86,13 +86,19 @@ inline int process(const std::vector<std::string> &args, const fs::path &cwd,
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-inline int mpi(const fs::path &root, const fs::path &dir, int ranks) {
+inline std::vector<std::string> mpi_command(const fs::path &root, int ranks,
+                                            const std::vector<std::string> &driver_arguments) {
     require(root.string().find_first_of("\"\n") == std::string::npos,
             "Unsupported quote/newline in configuration path");
     const char *launcher = getenv("HAWAII_TEST_MPI");
-    return process({launcher ? launcher : "mpirun", "--oversubscribe", "-np",
-                    std::to_string(ranks), (root / "driver.exe").string(),
-                    (dir / "input.conf").string()}, dir, dir / "run.log");
+    std::vector<std::string> command = {launcher ? launcher : "mpirun", "--oversubscribe", "-np",
+                                        std::to_string(ranks), (root / "driver.exe").string()};
+    command.insert(command.end(), driver_arguments.begin(), driver_arguments.end());
+    return command;
+}
+
+inline int mpi(const fs::path &root, const fs::path &dir, int ranks) {
+    return process(mpi_command(root, ranks, {(dir / "input.conf").string()}), dir, dir / "run.log");
 }
 
 using Rows = std::vector<std::array<double, 2>>;

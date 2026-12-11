@@ -32,9 +32,6 @@ extern "C" {
 		        double* xcos2, double* xcos2d);
 }
 
-#define DIPOLE_COAR_IMPLEMENTATION
-#include "dipole_coar.c"
-
 double pes_lab(double *q) {
     static double qmol[5];
     linear_molecule_atom_lab_to_mol(q, qmol);
@@ -132,6 +129,11 @@ void dipole_lab(double *q, double diplab[3])
 #endif
 }
 
+/**
+ * @brief Print the CO-Ar PR_MU parameters and a free-rotor R-branch diagnostic.
+ *
+ * The R(J) line uses \f$\kappa = J + 1\f$ for the centrifugal distortion correction.
+ */
 int main()
 {
     printf("II(CO) = %.15e\n", II_CO*AMU*ALU*ALU);
@@ -139,9 +141,7 @@ int main()
     double MU = m_CO * m_Ar / (m_CO + m_Ar); 
     printf("mu(CO) = %.15e a.m.u.\n", MU);
 
-    double D_kHz = 183.5058;
-    double D_cm = D_kHz*1e3 / LightSpeed_cm;
-    printf("D(CO) = %.5e cm-1\n", D_cm); 
+    printf("D(CO) = %.5e cm-1\n", D_CO);
 
     printf("tau = %.15e\n", 0.988e-10 / ATU);
 
@@ -150,14 +150,12 @@ int main()
     double B_cm = Planck/(8.0*M_PI*M_PI*II_CO*AMU*ALU*ALU) / LightSpeed_cm; // cm-1
     printf("B(CO) = %.5e cm-1\n", B_cm);
     printf("B(CO) = %.5f MHz\n", B_MHz);
-   
-    
-    int J = 30;
-    double Beff_cm = B_cm - 2*D_cm*(J + 1)*(J + 1); 
-    printf("J = %d => B_eff(CO) = %.5e\n", J, Beff_cm);
 
-    double IIeff = Planck/(8.0*M_PI*M_PI*Beff_cm*LightSpeed*100)/AMU/ALU/ALU;
-    printf("II = %.10e => IIeff = %.10e\n", II_CO, IIeff); 
+    const int J = 30;
+    const double effective_inertia = rotor_effective_inertia(II_CO, D_CO, J + 1.);
+    const double B_eff_cm = B_cm * (II_CO / effective_inertia);
+    printf("J = %d => B_eff(CO) = %.5e\n", J, B_eff_cm);
+    printf("II = %.10e => IIeff = %.10e\n", II_CO, effective_inertia);
 
     double mu_D = mu_CO * ADIPTODEBYE;
     printf("mu(CO) = %.5f D\n", mu_D); 
@@ -180,10 +178,12 @@ int main2(int argc, char *argv[])
     double I1[2] = {II_CO, II_CO};
     MoleculeSystem ms = init_ms(MU, LINEAR_MOLECULE_REQ_INTEGER, ATOM, I1, NULL, seeds[_wrank]);
     ms.m1.DJ = D_CO;
+    ms.m1.torque_cache_len = 30;
+    ms.m1.torque_limit = 5e-6;
 
     pes = pes_lab;
     dpes = dpes_lab;
-    dipole = dipole_lab;
+    dipole_1 = dipole_lab;
 
     CalcParams params = {};
     params.ps = PAIR_STATE_FREE_AND_METASTABLE;
@@ -205,8 +205,6 @@ int main2(int argc, char *argv[])
     params.pesmin                                        = -105.0 / HTOCM;
     params.R0                                            = 40.0;
     params.ApproximateFrequencyMax                       = 150.0;
-    params.torque_cache_len                              = 30;
-    params.torque_limit                                  = 5e-6;
     params.average_time_between_collisions  = 0.988e-10 / ATU; // a.t.u.
    
     String_Builder sf_filename = {};
