@@ -207,12 +207,15 @@ patches and snapshots with the current source before applying them.
 - Build through `Makefile` with local paths in `Makefile.config`. Run calculations
   through `driver.exe` with a `.conf` file. This also applies to experimental and
   test programs that use HAWAIIHYBRID modules, unless an exception is explicitly
-  documented. The function-level controls in `hawaii_test.exe` and the offline
-  `campaign_stats.c` and `pressure_coefficients.c` tools are existing exceptions.
+  documented. The function-level controls in `hawaii_test.exe` are an existing
+  exception.
 - Keep code linked into the driver in `src/`, including shared pair setup and
-  kinematics. Keep independent post-processing and batch launchers in
-  `analysis/nmz/`. Keep example inputs in `example_configs/` and SLURM launchers
-  in `cluster/nmz/`.
+  kinematics. Keep reusable, portable example inputs in `example_configs/`.
+- Keep run-specific and campaign-specific material outside the repository. Use
+  the directory selected by `PROJECT_NAME` in an external experiment workspace.
+  This includes actual run configurations, launch scripts and SLURM job files,
+  local build and environment settings, campaign manifests and checksums, logs,
+  checkpoints, and results.
 - Build tests with `make hawaii_test.exe`. For NMZ engine changes run
   `./hawaii_test.exe -replay nmz-controls nmz-driver`. Exercise the affected
   driver configuration on a small case. Document NMZ input and output

@@ -6,8 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
-SCRIPT = Path(os.environ.get('NMZ_CAMPAIGN_SCRIPT', Path(__file__).resolve().parents[2] / 'cluster/nmz/production.sbatch')).resolve()
+script_path = os.environ.get('NMZ_CAMPAIGN_SCRIPT')
+SCRIPT = Path(script_path).resolve() if script_path else None
 
+
+@unittest.skipUnless(SCRIPT, 'Set NMZ_CAMPAIGN_SCRIPT to test an external SLURM runner')
 class CampaignRunnerTests(unittest.TestCase):
     def run_campaign(self, fail_config=''):
         with tempfile.TemporaryDirectory(prefix='nmz-campaign-') as tmp:

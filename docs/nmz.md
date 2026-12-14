@@ -288,5 +288,6 @@ No production convergence claim is made.
 
 ## Cluster execution
 
-The bounded SLURM campaign, job record, runtime environment, and convergence
-inputs are documented in [cluster/nmz/README.md](../cluster/nmz/README.md).
+Keep SLURM job scripts, campaign inputs, and runtime settings in an experiment
+workspace outside the repository. Store each run's logs and results in the
+directory selected by `PROJECT_NAME`.

@@ -29,6 +29,3 @@ TAGS
 
 __pycache__/
 *.pyc
-
-# Keep the reproducible cluster dependency configuration.
-!cluster/nmz/Makefile.config
