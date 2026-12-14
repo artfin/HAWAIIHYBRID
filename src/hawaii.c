@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+
 //#define ARENA_REGION_DEFAULT_CAPACITY (32*1024*1024)
 #define ARENA_REGION_DEFAULT_CAPACITY (8*1024)
 
@@ -16,6 +18,8 @@
 #define DEFAULT_NSWITCH_HISTOGRAM_MAX 20.0
 
 #include "hawaii.h"
+#include "file_utils.h"
+#include <float.h>
 #include <limits.h>
 #include <stdint.h>
 #include <sys/time.h>
@@ -50,13 +54,13 @@ static_assert(PAIR_STATE_COUNT == 4, "");
 
 const char *CALCULATION_TYPES[CALCULATION_TYPES_COUNT] = {
     "NONE",
-    "PR_MU",
+    "FLUX",
     "CORRELATION_SINGLE",
     "CORRELATION_ARRAY",
     "PROCESSING",
     "CALCULATE_PHASE_SPACE_M0",
     "CALCULATE_PHASE_SPACE_M2",
-    "PR_MU_TRANSITION_FREQUENCY_SAMPLING",
+    "FLUX_TRANSITION_FREQUENCY_SAMPLING",
     "PARTITION_FUNCTION",
     "NMZ_FLUX",
     "ROTOR_BATH_DYNAMICS",
@@ -399,7 +403,7 @@ const char* display_monomer_type(MonomerType t) {
 /**
  * @brief Compute the effective moment of inertia for a distorted linear rotor.
  *
- * PR_MU, PR_MU_TRANSITION_FREQUENCY_SAMPLING, NMZ_FLUX, and rotor-bath
+ * FLUX, FLUX_TRANSITION_FREQUENCY_SAMPLING, NMZ_FLUX, and rotor-bath
  * calculations use this correction. For the free-rotor R branch with
  * \f$\kappa = J_{\mathrm{lower}} + 1\f$, the line
  * wavenumber is \f$2\kappa B_{\mathrm{eff}}\f$, where
@@ -1523,6 +1527,24 @@ double generate_open_uniform(void) {
     return value;
 }
 
+/**
+ * @brief Sample the waiting time to the next event of a Poisson process using mtwist.
+ *
+ * @param mean Finite, nonnegative mean waiting time, in the caller's time units.
+ * @return A finite waiting time in the same units. Zero mean disables the wait.
+ *         Positive waits outside the representable range use the nearest finite endpoint.
+ */
+double generate_exponential_wait(double mean) {
+    if (!isfinite(mean) || mean < 0.)
+        hawaii_fatal("Mean waiting time must be finite and nonnegative");
+    if (mean == 0.) return 0.;
+
+    // Invert the exponential CDF for a unit-mean wait, then scale by the mean.
+    const double unit_wait = -log1p(-generate_open_uniform());
+    if (unit_wait > 1. && mean >= DBL_MAX / unit_wait) return DBL_MAX;
+    return fmax(DBL_TRUE_MIN, mean * unit_wait);
+}
+
 double generate_normal(double sigma) 
 /*
  * Generate normally distributed variable using Box-Muller method
@@ -1550,16 +1572,13 @@ double generate_normal(double sigma)
 }
 
 /**
- * @brief Set an isotropic linear rotor orientation from two uniform variates.
- *
- * Pair phase-space sampling and mini-MD use the same angle convention while
- * drawing variates from their own random streams.
+ * @brief Draw an isotropic linear-rotor orientation from the initialized mtwist stream.
  * @param[in,out] rotor Linear monomer with allocated canonical coordinates.
- * @param[in] azimuth_draw Uniform variate for the azimuth in [0, 1).
- * @param[in] polar_draw Uniform variate mapped to the cosine of the polar angle.
+ * @param[in] open_polar Exclude zero from the polar draw to avoid the south pole.
  */
-void linear_rotor_set_isotropic_angles(Monomer *rotor, double azimuth_draw, double polar_draw) {
-    rotor->qp[IPHI] = 2. * M_PI * azimuth_draw;
+static void linear_rotor_set_isotropic_angles(Monomer *rotor, bool open_polar) {
+    rotor->qp[IPHI] = 2. * M_PI * mt_drand();
+    const double polar_draw = open_polar ? generate_open_uniform() : mt_drand();
     rotor->qp[ITHETA] = acos(2. * polar_draw - 1.);
 }
 
@@ -1575,25 +1594,27 @@ double linear_rotor_canonical_p_phi(const Monomer *rotor, double local_momentum)
 }
 
 /**
- * @brief Sample an isotropic phase point for a linear rotor at fixed angular momentum.
+ * @brief Set linear-rotor momenta from a magnitude and an angle in the tangent plane.
  *
- * The axis is uniform on the sphere and the momentum direction is uniform
- * in the plane perpendicular to the axis. Each calculation mode supplies
- * its own variates in its established draw order. The angles are in radians
- * and the momenta are in atomic units.
- * @param[in,out] rotor Linear monomer whose canonical phase point is set.
- * @param[in] j Nonnegative angular momentum magnitude in atomic units.
- * @param[in] azimuth_draw Uniform variate in [0, 1) for the axis azimuth.
- * @param[in] polar_draw Uniform variate in [0, 1) for the cosine of the polar angle.
- * @param[in] tangent_draw Uniform variate in [0, 1) for the momentum direction.
+ * The rotor orientation is set first. The angle is in radians and the
+ * angular momentum is in atomic units.
  */
-static void sample_rotor_at_fixed_j(Monomer *rotor, double j, double azimuth_draw,
-                                    double polar_draw, double tangent_draw) {
-    linear_rotor_set_isotropic_angles(rotor, azimuth_draw, polar_draw);
-
-    const double angle = 2.0 * M_PI * tangent_draw;
+static void linear_rotor_set_tangent_momentum(Monomer *rotor, double j, double angle) {
     rotor->qp[IPTHETA] = j * cos(angle);
     rotor->qp[IPPHI] = linear_rotor_canonical_p_phi(rotor, j * sin(angle));
+}
+
+/**
+ * @brief Draw an isotropic linear-rotor phase point at fixed angular momentum.
+ *
+ * Gordon and Mini-MD use the initialized mtwist
+ * stream. The orientation is sampled first, followed by the tangent momentum direction.
+ * @param[in,out] rotor Linear monomer whose canonical phase point is set.
+ * @param[in] j Nonnegative angular momentum magnitude in atomic units.
+ */
+void sample_rotor_at_fixed_j(Monomer *rotor, double j) {
+    linear_rotor_set_isotropic_angles(rotor, true);
+    linear_rotor_set_tangent_momentum(rotor, j, 2.0 * M_PI * mt_drand());
 }
 
 /**
@@ -1603,8 +1624,7 @@ static void sample_rotor_at_fixed_j(Monomer *rotor, double j, double azimuth_dra
  * the configured radial bounds, and sample the orbit and monomer angles
  * isotropically in the laboratory frame.
  */
-void q_generator(MoleculeSystem *ms, CalcParams *params)
-{
+void q_generator(MoleculeSystem *ms, const CalcParams *params) {
     assert(params->sampler_Rmin > 0);
     assert(params->sampler_Rmax > 0);
 
@@ -1622,9 +1642,7 @@ void q_generator(MoleculeSystem *ms, CalcParams *params)
         case LINEAR_MOLECULE_REQ_INTEGER:
         case LINEAR_MOLECULE_REQ_HALFINTEGER:
         case LINEAR_MOLECULE: {
-            const double azimuth_draw = mt_drand();
-            const double polar_draw = mt_drand();
-            linear_rotor_set_isotropic_angles(&ms->m1, azimuth_draw, polar_draw);
+            linear_rotor_set_isotropic_angles(&ms->m1, false);
             break;
         }
         case ROTOR: {
@@ -1643,9 +1661,7 @@ void q_generator(MoleculeSystem *ms, CalcParams *params)
         case LINEAR_MOLECULE_REQ_INTEGER:
         case LINEAR_MOLECULE_REQ_HALFINTEGER:
         case LINEAR_MOLECULE: {
-            const double azimuth_draw = mt_drand();
-            const double polar_draw = mt_drand();
-            linear_rotor_set_isotropic_angles(&ms->m2, azimuth_draw, polar_draw);
+            linear_rotor_set_isotropic_angles(&ms->m2, false);
             break;
         }
         case ROTOR: {
@@ -2896,52 +2912,353 @@ int correlation_eval(Arena *a, MoleculeSystem *ms, Trajectory *traj, CalcParams 
 
 
 #ifdef USE_MPI
+#include "dipole_correlation.h"
+#include "gordon.h"
+#include "flux.h"
 #include "hep_hawaii.h"
 #include "nmz.h"
 #include "mini_md_bath.h"
+#include "mini_md_burn_in.h"
+#include "mini_md_checkpoint.h"
+#include "mini_md_diagnostics.h"
 #include "mini_md_reservoir.h"
-#include "mini_md_trace.h"
+#include "mini_md_spectrum.h"
 #include <limits.h>
 
-/**
- * @brief Draw an initial linear-rotor phase at fixed J for mini-MD.
- *
- * Draw from the initialized mtwist stream and use the shared phase-point
- * transformation. The polar variate is chosen in (0, 1).
- */
-static void sample_mini_md_rotor_at_fixed_j(Monomer *rotor, double j) {
-    const double azimuth_draw = mt_drand();
-    const double polar_draw = generate_open_uniform();
-    const double tangent_draw = mt_drand();
-    sample_rotor_at_fixed_j(rotor, j, azimuth_draw, polar_draw, tangent_draw);
+/** @brief Print the completed iteration and cumulative wall times. */
+static void print_iteration_times(double iteration_elapsed, double run_elapsed) {
+    PRINT0("  Iteration wall time: %.3f s\n", iteration_elapsed);
+    PRINT0("  Total wall time: %.3f s\n", run_elapsed);
+    fflush(stdout);
+}
+
+/** @brief Report wall times measured on rank zero. */
+static void report_iteration_time(double iteration_start, double run_start) {
+    if (_wrank != 0) return;
+    const double now = MPI_Wtime();
+    print_iteration_times(now - iteration_start, now - run_start);
+}
+
+/** @brief Draw the same starting phase space for a production or pilot rotor-bath history. */
+static MiniMdBath prepare_rotor_bath_history(MoleculeSystem *ms, const CalcParams *params,
+                                             const RotorBathGrid *grid,
+                                             const MiniMdThermalFill *thermal_fill, bool report) {
+    double kappa = ms->m1.initial_j;
+    if (thermal_fill) {
+        const double sigma_j = sqrt(params->rotor_bath_rigid_inertia * grid->thermal_energy);
+        kappa = round(sigma_j * sqrt(-2. * log(generate_open_uniform())));
+        if (!isfinite(kappa)) hawaii_fatal("Nonfinite initial thermal rotor angular momentum");
+    }
+    const double inertia =
+        rotor_effective_inertia(params->rotor_bath_rigid_inertia, ms->m1.DJ, kappa);
+    sample_rotor_at_fixed_j(&ms->m1, kappa);
+    ms->m1.II[0] = inertia;
+    ms->m1.II[1] = inertia;
+
+    MiniMdBath bath = mini_md_init_bath(ms, params, 0.);
+    bath.centre_velocity = mini_md_draw_maxwell_velocity(grid->sigma_molecule);
+    if (thermal_fill) {
+        mini_md_draw_initial_atoms(&bath, thermal_fill, grid->sigma_atom);
+        mini_md_finish_initial_fill(&bath);
+        if (report) {
+            MINI_MD_HISTORY_SUMMARY("# ROTOR_BATH_THERMAL_START atoms=%zu kappa=%.0f\n",
+                                    linear_atoms_count(ms), kappa);
+        }
+    }
+    if (report) {
+        MINI_MD_HISTORY_SUMMARY("  Initial angular momentum = %.0f hbar, active atoms = %zu\n",
+                                kappa, linear_atoms_count(ms));
+    }
+    return bath;
+}
+
+/** @brief Advance to the readout point after departures and before arrivals on a bath grid. */
+static void advance_rotor_bath_to_readout(MiniMdBath *bath, const MiniMdArrivalClock *arrivals,
+                                          size_t node, double step) {
+    if (node > 0) {
+        mini_md_advance_bath(bath, node * step, arrivals->next * step);
+        mini_md_depart_atoms(bath);
+    }
+}
+
+/** @brief Evaluate the laboratory dipole in atomic units at a rotor-bath readout point. */
+static CartesianDipole read_rotor_bath_dipole(MoleculeSystem *ms) {
+    CartesianDipole dipole;
+    extract_q_and_write_into_ms(ms);
+    dipole_1(ms->intermediate_q, dipole.component);
+    return dipole;
+}
+
+/** @brief Propagate a pilot prefix and accumulate its paired window differences. */
+static void sample_rotor_bath_pilot(MoleculeSystem *ms, const CalcParams *params,
+                                    const RotorBathGrid *grid,
+                                    const MiniMdThermalFill *thermal_fill, MiniMdBurnIn *burn_in,
+                                    MiniMdBurnInPilot *pilot, size_t samples) {
+    MiniMdBath bath = prepare_rotor_bath_history(ms, params, grid, thermal_fill, false);
+    MiniMdArrivalClock arrivals = mini_md_start_arrival_clock(&bath, grid);
+    for (size_t k = 0; k < samples; ++k) {
+        advance_rotor_bath_to_readout(&bath, &arrivals, k, params->sampling_time);
+        const CartesianDipole dipole = read_rotor_bath_dipole(ms);
+        const OrbitalVector velocity = linear_atoms_lab_velocity(ms, bath.centre_velocity);
+        mini_md_observe_burn_in(burn_in, k, rotor_j(ms), linear_atoms_count(ms), velocity, &dipole);
+        mini_md_process_arrivals(&bath, grid, &arrivals, k);
+    }
+    mini_md_add_burn_in_probe(burn_in, pilot);
+    mini_md_free_bath(&bath);
 }
 
 /**
- * @brief Run the ROTOR_BATH_DYNAMICS calculation from its input settings.
+ * @brief Choose one production origin for the rotor-bath ensemble.
  *
- * Initialize the rotor and empty bath, then advance the active system on
- * the time grid and dispatch the boundary events. Record the laboratory dipole
- * at every grid point. Sampling uses the mtwist stream prepared before dispatch.
- * @param[in,out] ms Configured linear rotor and atom.
- * @param[in] params Validated dynamics and reservoir settings.
- * @param[in] identity Provenance supplied by the caller, or NULL when unavailable.
- * @return Zero after successful publication of the history.
+ * All ranks reduce the sufficient statistics of independent pilot histories.
+ * An independently seeded mtwist stream preserves the production draw order.
+ * A wider probe uses fresh histories and must still fit before the last origin.
  */
-int run_rotor_bath_dynamics(MoleculeSystem *ms, const CalcParams *params,
-                            const DriverRunIdentity *identity) {
+static size_t rotor_bath_ensemble_first_sample(MoleculeSystem *ms, const CalcParams *params,
+                                               const RotorBathGrid *grid,
+                                               const MiniMdThermalFill *thermal_fill,
+                                               size_t pilot_histories) {
+    const size_t last_origin = grid->horizon - grid->max_lag;
+    MiniMdBurnIn *burn_in = mini_md_create_burn_in(params, grid, last_origin);
+    mt_state *rng = mt_getstate();
+    const mt_state production_rng = *rng;
+    mts_seed32new(rng, (uint32_t)ms->seed ^ UINT32_C(0x6baa7fb9));
+    const size_t quota = flux_quota(pilot_histories, (size_t)_wsize, (size_t)_wrank);
+    const bool root = _wrank == 0;
+    PRINT0("  Calibrating rotor-bath burn-in on %zu independent pilot histories\n",
+           pilot_histories);
+
+    size_t first_sample = 0;
+    for (;;) {
+        MiniMdBurnInPilot pilot = {0};
+        const size_t samples = mini_md_begin_burn_in_probe(burn_in);
+        for (size_t n = 0; n < quota; ++n) {
+            mini_md_begin_burn_in_probe(burn_in);
+            sample_rotor_bath_pilot(ms, params, grid, thermal_fill, burn_in, &pilot, samples);
+        }
+        const int differences = sizeof(pilot.differences) / sizeof(double);
+        const int transitions = sizeof(pilot.transitions) / sizeof(uint64_t);
+        MPI_Reduce(root ? MPI_IN_PLACE : pilot.differences, pilot.differences, differences,
+                   MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        MPI_Reduce(root ? MPI_IN_PLACE : pilot.squares, pilot.squares, differences, MPI_DOUBLE,
+                   MPI_SUM, 0, MPI_COMM_WORLD);
+        MPI_Reduce(root ? MPI_IN_PLACE : pilot.transitions, pilot.transitions, transitions,
+                   MPI_UINT64_T, MPI_SUM, 0, MPI_COMM_WORLD);
+        int agrees = root && mini_md_burn_in_pilot_agrees(burn_in, &pilot, pilot_histories);
+        MPI_Bcast(&agrees, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        if (agrees) {
+            first_sample = samples;
+            break;
+        }
+        if (!mini_md_grow_burn_in_probe(burn_in))
+            hawaii_fatal("Ensemble rotor-bath burn-in unresolved before the last valid CF origin");
+    }
+
+    *rng = production_rng;
+    mini_md_free_burn_in(burn_in);
+    PRINT0("  Common burn-in: %zu samples (%.6g a.u.)\n", first_sample,
+           first_sample * params->sampling_time);
+    return first_sample;
+}
+
+/**
+ * @brief Propagate a production history and retain its dipoles after burn-in.
+ *
+ * The selected cutoff leaves the full correlation lag grid available. A small
+ * run without an ensemble pilot uses the single-history online check.
+ * @return Number of retained dipoles on the integration grid.
+ */
+static size_t sample_rotor_bath_dipole_history(MoleculeSystem *ms, const CalcParams *params,
+                                               const RotorBathGrid *grid,
+                                               const MiniMdThermalFill *thermal_fill,
+                                               CartesianDipole *dipoles,
+                                               MiniMdDiagnostics *diagnostics,
+                                               size_t ensemble_first_sample) {
+    MiniMdBath bath = prepare_rotor_bath_history(ms, params, grid, thermal_fill, true);
+    const OrbitalVector initial_p = mini_md_total_momentum(&bath);
+    MiniMdArrivalClock arrivals = mini_md_start_arrival_clock(&bath, grid);
+    const double step = params->sampling_time;
+    const bool adaptive = params->rotor_bath_pressure_bar > 0. && ensemble_first_sample == 0;
+    const size_t latest_origin = grid->horizon - grid->max_lag;
+    MiniMdBurnIn *burn_in = adaptive ? mini_md_create_burn_in(params, grid, latest_origin) : NULL;
+    size_t first_sample = ensemble_first_sample;
+    for (size_t k = 0; k <= grid->horizon; ++k) {
+        if (burn_in && k == latest_origin) {
+            mini_md_free_burn_in(burn_in);
+            mini_md_free_bath(&bath);
+            hawaii_fatal("Automatic rotor-bath burn-in unresolved before the last valid CF origin");
+        }
+        advance_rotor_bath_to_readout(&bath, &arrivals, k, step);
+        const bool retained = !burn_in && k >= first_sample;
+        mini_md_observe_diagnostics(diagnostics, k, &bath, arrivals.entered, initial_p, retained);
+        if (burn_in) {
+            const CartesianDipole dipole = read_rotor_bath_dipole(ms);
+            const OrbitalVector velocity = linear_atoms_lab_velocity(ms, bath.centre_velocity);
+            if (mini_md_observe_burn_in(burn_in, k, rotor_j(ms), linear_atoms_count(ms), velocity,
+                                        &dipole)) {
+                first_sample = k + 1;
+                mini_md_free_burn_in(burn_in);
+                burn_in = NULL;
+            }
+        } else if (retained) {
+            dipoles[k - first_sample] = read_rotor_bath_dipole(ms);
+        }
+        mini_md_process_arrivals(&bath, grid, &arrivals, k);
+    }
+    const size_t samples = grid->horizon + 1 - first_sample;
+    const char *mode = ensemble_first_sample ? "ensemble"
+                       : adaptive            ? "automatic"
+                                             : "free_rotation";
+    const size_t origins = samples - grid->max_lag;
+    MINI_MD_HISTORY_SUMMARY("  Burn-in: %zu samples (%.6g a.u.)\n", first_sample,
+                            first_sample * step);
+    MINI_MD_HISTORY_SUMMARY("  Dipole samples: %zu retained, %zu common time origins\n", samples,
+                            origins);
+    MINI_MD_HISTORY_SUMMARY(
+        "# ROTOR_BATH_BURN_IN mode=%s burn_in=%zu time_au=%.17g retained=%zu origins=%zu\n", mode,
+        first_sample, first_sample * step, samples, origins);
+    mini_md_report_arrival_statistics(&bath, grid, &arrivals);
+    mini_md_report_energy(&bath);
+    mini_md_free_bath(&bath);
+    return samples;
+}
+
+/** @brief Limit each MPI transfer to a count representable by an int. */
+static int rotor_bath_mpi_count(size_t remaining) {
+    return remaining > INT_MAX ? INT_MAX : (int)remaining;
+}
+
+enum { ROTOR_BATH_HISTORY_REPORT_TAG, ROTOR_BATH_HISTORY_LAGS_TAG, ROTOR_BATH_HISTORY_GRID_TAG };
+
+/** @brief Send the raw lag sums of the finished worker history to the checkpoint writer. */
+static void send_rotor_bath_lags(const double *sums, size_t lags) {
+    for (size_t offset = 0; offset < lags;) {
+        const int count = rotor_bath_mpi_count(lags - offset);
+        MPI_Send(sums + offset, count, MPI_DOUBLE, 0, ROTOR_BATH_HISTORY_LAGS_TAG, MPI_COMM_WORLD);
+        offset += (size_t)count;
+    }
+}
+
+/** @brief Merge the received history into its assigned group in global iteration order. */
+static void receive_rotor_bath_lags(int worker, double *group, double *buffer, size_t lags) {
+    for (size_t offset = 0; offset < lags;) {
+        const int count = rotor_bath_mpi_count(lags - offset);
+        MPI_Recv(buffer, count, MPI_DOUBLE, worker, ROTOR_BATH_HISTORY_LAGS_TAG, MPI_COMM_WORLD,
+                 MPI_STATUS_IGNORE);
+        for (int i = 0; i < count; ++i) {
+            group[offset + (size_t)i] += buffer[i];
+        }
+        offset += (size_t)count;
+    }
+}
+
+/** @brief Return the accumulator for a history's fixed round-robin group. */
+static double *rotor_bath_lag_group(double **groups, size_t count, size_t history, size_t lags) {
+    const size_t group = (history - 1) % count;
+    if (!groups[group]) {
+        groups[group] = calloc(lags, sizeof(*groups[group]));
+        if (!groups[group]) hawaii_fatal("Cannot allocate rotor-bath lag group");
+    }
+    return groups[group];
+}
+
+/** @brief Form the normalized cumulative CF and commit the matching diagnostic snapshot. */
+static void save_rotor_bath_iteration(Checkpoint *checkpoint, CFnc *correlation,
+                                      const CalcParams *params, double distortion,
+                                      const MiniMdDiagnostics *diagnostics, double **groups,
+                                      size_t planned_groups, size_t completed) {
+    const size_t occupied =
+        planned_groups ? (completed < planned_groups ? completed : planned_groups) : 1;
+    const size_t bytes = correlation->len * sizeof(*correlation->data);
+    memcpy(correlation->data, groups[0], bytes);
+    for (size_t group = 1; group < occupied; ++group) {
+        for (size_t lag = 0; lag < correlation->len; ++lag) {
+            correlation->data[lag] += groups[group][lag];
+        }
+    }
+    if (!normalize_correlation_by_zero_lag(correlation->data, correlation->len))
+        hawaii_fatal("Cannot normalize rotor-bath correlation at checkpoint %zu", completed);
+    correlation->ntraj = (double)completed;
+    if (!mini_md_write_checkpoint(checkpoint, *correlation, params, distortion, diagnostics, groups,
+                                  planned_groups)) {
+        hawaii_fatal("Cannot publish rotor-bath checkpoint %zu/%zu", completed,
+                     params->total_trajectories);
+    }
+    PRINT0("  Checkpoint %zu/%zu saved\n", completed, params->total_trajectories);
+}
+
+/** @brief Forward one worker history's diagnostics and propagation time to rank zero. */
+static void send_rotor_bath_report(const char *report, size_t length, double elapsed) {
+    const uint64_t bytes = length;
+    MPI_Send(&bytes, 1, MPI_UINT64_T, 0, ROTOR_BATH_HISTORY_REPORT_TAG, MPI_COMM_WORLD);
+    MPI_Send(&elapsed, 1, MPI_DOUBLE, 0, ROTOR_BATH_HISTORY_REPORT_TAG, MPI_COMM_WORLD);
+    for (size_t offset = 0; offset < length;) {
+        const int count = rotor_bath_mpi_count(length - offset);
+        MPI_Send(report + offset, count, MPI_CHAR, 0, ROTOR_BATH_HISTORY_REPORT_TAG,
+                 MPI_COMM_WORLD);
+        offset += (size_t)count;
+    }
+}
+
+/**
+ * @brief Publish a worker's history report on rank zero in global iteration order.
+ */
+static double receive_rotor_bath_report(int rank, size_t history, size_t total) {
+    PRINT0("\nITERATION %zu/%zu: Rotor-bath history (rank %d)\n", history, total, rank);
+    fflush(stdout);
+
+    uint64_t bytes = 0;
+    double elapsed = 0.;
+    MPI_Recv(&bytes, 1, MPI_UINT64_T, rank, ROTOR_BATH_HISTORY_REPORT_TAG, MPI_COMM_WORLD,
+             MPI_STATUS_IGNORE);
+    MPI_Recv(&elapsed, 1, MPI_DOUBLE, rank, ROTOR_BATH_HISTORY_REPORT_TAG, MPI_COMM_WORLD,
+             MPI_STATUS_IGNORE);
+    if (bytes >= SIZE_MAX) hawaii_fatal("Rotor-bath history report is too large");
+    const size_t length = (size_t)bytes;
+    char *report = malloc(length + 1);
+    if (!report) hawaii_fatal("Cannot allocate a rotor-bath history report");
+    for (size_t offset = 0; offset < length;) {
+        const int count = rotor_bath_mpi_count(length - offset);
+        MPI_Recv(report + offset, count, MPI_CHAR, rank, ROTOR_BATH_HISTORY_REPORT_TAG,
+                 MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        offset += (size_t)count;
+    }
+    report[length] = '\0';
+    PRINT0("%s", report);
+    free(report);
+    return elapsed;
+}
+
+/**
+ * @brief Calculate the normalized laboratory dipole autocorrelation of a rotor bath.
+ *
+ * Histories use thermal initial conditions or the requested fixed J and an
+ * empty bath. Each MPI process propagates complete histories using its own
+ * mtwist stream. Rank zero publishes each cumulative checkpoint in global history order.
+ * @param temperature Temperature of the rotor bath in kelvin.
+ * @return The normalized correlation and lag grid in atomic time units on rank zero.
+ *         Other ranks return an empty CFnc.
+ */
+CFnc run_rotor_bath_dynamics(MoleculeSystem *ms, const CalcParams *params, double temperature,
+                             const char *directory) {
+    INIT_WRANK;
+    INIT_WSIZE;
+    const size_t ranks = (size_t)_wsize;
+    const size_t rank = (size_t)_wrank;
+    const size_t histories = params->total_trajectories;
+    const size_t local_histories = flux_quota(histories, ranks, rank);
     const double molecule_mass = params->rotor_bath_molecule_mass;
     const double atom_mass = params->rotor_bath_atom_mass;
-    const double temperature = params->rotor_bath_temperature;
     const size_t points = params->MaxTrajectoryLength;
-    const double kappa = round(ms->m1.initial_j);
     const double density = nmz_density(params->rotor_bath_pressure_bar, temperature);
     const double thermal_energy = temperature / kBinv_Hartree;
     const double sigma_atom = sqrt(thermal_energy / atom_mass);
-    const double inertia =
-        rotor_effective_inertia(params->rotor_bath_rigid_inertia, ms->m1.DJ, kappa);
 
     const double step = params->sampling_time;
+    if (histories > UINT64_MAX / points) hawaii_fatal("Rotor-bath sample count overflows");
     const RotorBathGrid grid = {.horizon = points - 1,
+                                .max_lag = points / 2,
+                                .thermal_energy = thermal_energy,
                                 .sigma_molecule = sqrt(thermal_energy / molecule_mass),
                                 .sigma_atom = sigma_atom,
                                 .mean_atom_speed = sqrt(8. / M_PI) * sigma_atom,
@@ -2950,44 +3267,130 @@ int run_rotor_bath_dynamics(MoleculeSystem *ms, const CalcParams *params,
     if (!isfinite(grid.exposure)) {
         hawaii_fatal("Nonfinite atom entrance rate");
     }
-
-    MiniMdMetadata metadata = {.params = params,
-                               .identity = identity,
-                               .rotor = &ms->m1,
-                               .number_density = density,
-                               .initial_inertia = inertia,
-                               .initial_kappa = kappa,
-                               .seed = ms->seed,
-                               .steps = grid.horizon};
-
-    MiniMdTrace trace = mini_md_open_trace(params->cf_filename);
-
-    sample_mini_md_rotor_at_fixed_j(&ms->m1, kappa);
-    ms->m1.II[0] = inertia;
-    ms->m1.II[1] = inertia;
-
-    MiniMdBath bath = mini_md_init_bath(ms, params, 0.);
-    metadata.energy = &bath.energy;
-
-    MiniMdArrivalClock arrivals = mini_md_start_arrival_clock(&bath, &grid);
-    for (size_t k = 0; k <= grid.horizon; ++k) {
-        if (k > 0) {
-            mini_md_advance_bath(&bath, k * step, arrivals.next * step);
-            mini_md_depart_atoms(&bath);
-        }
-
-        double row[MINI_MD_TRACE_COLUMNS];
-        mini_md_sample_lab_dipole(ms, params->R0, row);
-        mini_md_write_trace_row(&trace, row);
-
-        mini_md_process_arrivals(&bath, &grid, &arrivals, k);
+    const bool thermal = ms->m1.initial_j < 0.;
+    MiniMdThermalFill thermal_fill = {0};
+    const size_t lags = grid.max_lag + 1;
+    Checkpoint *checkpoint =
+        rank == 0 ? mini_md_create_checkpoint(directory, params->cf_filename) : NULL;
+    PRINT0("\nRotor-bath calculation\n"
+           "  CALCULATION_TYPE = ROTOR_BATH_DYNAMICS\n"
+           "  TEMPERATURE = %.12g K\n"
+           "  PRESSURE = %.12g Torr\n"
+           "  R0 = %.12g bohr\n"
+           "  Histories = %zu across %zu MPI ranks\n"
+           "  History grid = %zu samples at %.6g a.u. intervals\n"
+           "  Correlation grid = %zu lags through %.6g a.u.\n"
+           "  CVODE tolerance = %.3g\n"
+           "  CF_FILENAME = %s\n",
+           temperature, params->rotor_bath_pressure_bar / TORR_TO_BAR, params->R0, histories, ranks,
+           points, step, lags, grid.max_lag * step, params->cvode_tolerance, params->cf_filename);
+    if (density > 0.)
+        PRINT0("  CF_BURN_IN_TOLERANCE = %.6g\n", params->rotor_bath_cf_burn_in_tolerance);
+    if (thermal && local_histories) {
+        thermal_fill = mini_md_prepare_thermal_fill(params, density, thermal_energy);
+        PRINT0("  Thermal start: mean initial bath population = %.6g atoms\n",
+               thermal_fill.mean_atoms);
+        PRINT0("# ROTOR_BATH_THERMAL_FILL mean_atoms=%.17g\n", thermal_fill.mean_atoms);
     }
 
-    mini_md_collect_arrival_statistics(&grid, &arrivals, &metadata);
-    mini_md_finish_trace(&trace, &metadata);
-    mini_md_free_bath(&bath);
+    const size_t pilot_histories = mini_md_burn_in_pilot_count(params);
+    const size_t ensemble_first_sample =
+        pilot_histories ? rotor_bath_ensemble_first_sample(
+                              ms, params, &grid, thermal ? &thermal_fill : NULL, pilot_histories)
+                        : 0;
 
-    return 0;
+    if (points > SIZE_MAX / sizeof(CartesianDipole)) {
+        hawaii_fatal("Rotor-bath dipole buffer size overflows");
+    }
+    CartesianDipole *dipoles = local_histories ? malloc(points * sizeof(*dipoles)) : NULL;
+    double *history_sums = local_histories ? malloc(lags * sizeof(*history_sums)) : NULL;
+    const size_t planned_groups = mini_md_spectral_block_count(histories);
+    const size_t group_count = planned_groups ? planned_groups : 1;
+    double **groups = rank == 0 ? calloc(group_count, sizeof(*groups)) : NULL;
+    CFnc correlation = {.data = rank == 0 ? malloc(lags * sizeof(*correlation.data)) : NULL,
+                        .len = lags,
+                        .capacity = lags,
+                        .Temperature = temperature,
+                        .normalized = true};
+    if ((local_histories && (!dipoles || !history_sums)) ||
+        (rank == 0 && (!groups || !correlation.data))) {
+        hawaii_fatal("Cannot allocate rotor-bath correlation buffers");
+    }
+    if (planned_groups) PRINT0("  Spectral jackknife groups = %zu\n", planned_groups);
+    MiniMdDiagnostics *diagnostics = mini_md_create_diagnostics(points, local_histories != 0);
+
+    const double run_start = MPI_Wtime();
+    for (size_t local = 0; local < local_histories; ++local) {
+        const size_t history = local * ranks + rank + 1;
+        char *report = NULL;
+        size_t report_length = 0;
+        FILE *const journal = _logfile;
+        if (rank != 0) {
+            mini_md_reset_diagnostics(diagnostics);
+            memset(history_sums, 0, lags * sizeof(*history_sums));
+            _logfile = open_memstream(&report, &report_length);
+            if (!_logfile) hawaii_fatal("Cannot open rotor-bath history report buffer");
+        } else {
+            if (ranks == 1) {
+                PRINT0("\nITERATION %zu/%zu: Rotor-bath history\n", history, histories);
+            } else {
+                PRINT0("\nITERATION %zu/%zu: Rotor-bath history (rank 0)\n", history, histories);
+            }
+            fflush(stdout);
+        }
+        const double iteration_start = MPI_Wtime();
+        const size_t samples =
+            sample_rotor_bath_dipole_history(ms, params, &grid, thermal ? &thermal_fill : NULL,
+                                             dipoles, diagnostics, ensemble_first_sample);
+        double *sums =
+            rank == 0 ? rotor_bath_lag_group(groups, group_count, history, lags) : history_sums;
+        if (!accumulate_dipole_autocorrelation_sums(dipoles, samples, sums, lags)) {
+            hawaii_fatal("Cannot accumulate finite rotor-bath dipole sums for history %zu",
+                         history);
+        }
+        const double elapsed = MPI_Wtime() - iteration_start;
+
+        if (rank == 0) {
+            save_rotor_bath_iteration(checkpoint, &correlation, params, ms->m1.DJ, diagnostics,
+                                      groups, planned_groups, history);
+            print_iteration_times(elapsed, MPI_Wtime() - run_start);
+            const size_t remaining = histories - history;
+            const size_t peers = remaining < ranks - 1 ? remaining : ranks - 1;
+            for (size_t worker = 1; worker <= peers; ++worker) {
+                const size_t peer_history = history + worker;
+                const double peer_time =
+                    receive_rotor_bath_report((int)worker, peer_history, histories);
+                double *group = rotor_bath_lag_group(groups, group_count, peer_history, lags);
+                receive_rotor_bath_lags((int)worker, group, history_sums, lags);
+                mini_md_receive_diagnostics(diagnostics, (int)worker, ROTOR_BATH_HISTORY_GRID_TAG);
+                save_rotor_bath_iteration(checkpoint, &correlation, params, ms->m1.DJ, diagnostics,
+                                          groups, planned_groups, peer_history);
+                print_iteration_times(peer_time, MPI_Wtime() - run_start);
+            }
+        } else {
+            if (fclose(_logfile) != 0)
+                hawaii_fatal("Cannot close rotor-bath history report buffer");
+            _logfile = journal;
+            send_rotor_bath_report(report, report_length, elapsed);
+            free(report);
+            send_rotor_bath_lags(history_sums, lags);
+            mini_md_send_diagnostics(diagnostics, ROTOR_BATH_HISTORY_GRID_TAG);
+        }
+    }
+    free(thermal_fill.cumulative_weight);
+    free(dipoles);
+    free(history_sums);
+    mini_md_free_diagnostics(diagnostics);
+    if (rank == 0) {
+        for (size_t group = 0; group < group_count; ++group) {
+            free(groups[group]);
+        }
+        free(groups);
+        checkpoint_free(checkpoint);
+        correlation.t = linspace(0., step * grid.max_lag, lags);
+    }
+    MPI_Barrier(MPI_COMM_WORLD);
+    return rank == 0 ? correlation : (CFnc){0};
 }
 
 CFncArray calculate_correlation_array_and_save(MoleculeSystem *ms, CalcParams *params, double base_temperature)
@@ -3009,6 +3412,9 @@ CFncArray calculate_correlation_array_and_save(MoleculeSystem *ms, CalcParams *p
     assert(params->num_satellite_temperatures >= 1);
     assert(params->satellite_temperatures != NULL); 
     assert(params->cf_filenames != NULL);
+    if (_wrank == 0 &&
+        !file_check_output_paths(params->cf_filenames, params->num_satellite_temperatures))
+        hawaii_fatal("Invalid correlation array output paths");
 
     Arena a = {0};
 
@@ -3078,7 +3484,7 @@ CFncArray calculate_correlation_array_and_save(MoleculeSystem *ms, CalcParams *p
     FILE **fps = arena_alloc(&a, params->num_satellite_temperatures * sizeof(FILE*)); 
     if (_wrank == 0) {
         for (size_t st = 0; st < params->num_satellite_temperatures; ++st) {
-            fps[st] = fopen(params->cf_filenames[st], "w");
+            fps[st] = file_open_output(params->cf_filenames[st], "w");
             if (fps[st] == NULL) { 
                 printf("ERROR: Could not open '%s' for writing! Exiting...\n", params->cf_filenames[st]);
                 exit(1);
@@ -3427,12 +3833,55 @@ CFncArray calculate_correlation_array_and_save(MoleculeSystem *ms, CalcParams *p
     arena_free(&a);
 
     return ca_total;
-} 
+}
 
-void setup_nswitch_histogram_for_monomer(Monomer *m)
-{
-    if ((m->t != LINEAR_MOLECULE_REQ_INTEGER) && (m->t != LINEAR_MOLECULE_REQ_HALFINTEGER)) {
-        INFO("nswitch histogram is not set up for monomer %d (%s)\n\n", m->index, display_monomer_type(m->t)); 
+/** @brief Whether the linear monomer records requantization switches. */
+static bool has_switch_histogram(const Monomer *monomer) {
+    return monomer->t == LINEAR_MOLECULE_REQ_INTEGER ||
+           monomer->t == LINEAR_MOLECULE_REQ_HALFINTEGER;
+}
+
+/** @brief Whether the linear monomer records its angular momenta. */
+static bool has_angular_histograms(const Monomer *monomer) {
+    return monomer->t == LINEAR_MOLECULE || has_switch_histogram(monomer);
+}
+
+/** @brief Use no file path for a histogram sent to standard output. */
+static const char *histogram_file_path(const char *path) {
+    return path && strcmp(path, "stdout") != 0 ? path : NULL;
+}
+
+/** @brief Collect the histogram files opened for the two native monomers. */
+size_t pair_histogram_output_paths(const Monomer *first, const Monomer *second,
+                                   bool record_switches, const char **paths) {
+    const Monomer *monomers[] = {first, second};
+    size_t count = 0;
+    for (size_t i = 0; i < sizeof(monomers) / sizeof(monomers[0]); ++i) {
+        const Monomer *m = monomers[i];
+        if (has_angular_histograms(m)) {
+            paths[count++] = histogram_file_path(m->jini_histogram_filename);
+            paths[count++] = histogram_file_path(m->jfin_histogram_filename);
+        }
+        if (record_switches && has_switch_histogram(m))
+            paths[count++] = histogram_file_path(m->nswitch_histogram.filename);
+    }
+    return count;
+}
+
+/** @brief Check a pair calculation's results and histogram files as one group. */
+static bool check_pair_output_paths(const MoleculeSystem *ms, const char *result, const char *extra,
+                                    bool record_switches) {
+    const char *paths[2 + PAIR_HISTOGRAM_OUTPUT_COUNT] = {result, extra};
+    const size_t count = pair_histogram_output_paths(&ms->m1, &ms->m2, record_switches, paths + 2);
+    return file_check_output_paths(paths, 2 + count);
+}
+
+/** @brief Set up the histogram of requantization switches for eligible FLUX or correlation
+ * monomers. */
+void setup_nswitch_histogram_for_monomer(Monomer *m) {
+    if (!has_switch_histogram(m)) {
+        INFO("nswitch histogram is not set up for monomer %d (%s)\n\n", m->index,
+             display_monomer_type(m->t));
         return;
     }
 
@@ -3444,12 +3893,17 @@ void setup_nswitch_histogram_for_monomer(Monomer *m)
     PRINT0("Initializing histogram to store number of requantization switches for monomer %d (%s) on individual trajectories within the range"
             " [%.1e -- %.1e] using %zu bins\n", m->index, display_monomer_type(m->t), 0.0, m->nswitch_histogram.max, m->nswitch_histogram.nbins);
 
-    if (strcmp(m->nswitch_histogram.filename, "stdout") == 0) {
-        PRINT0("Outputting the histogram to standard output\n\n");
-        m->nswitch_histogram.fp = stdout;
-    } else {
-        PRINT0("Writing the histogram to %s\n\n", m->nswitch_histogram.filename);
-        m->nswitch_histogram.fp = fopen(m->nswitch_histogram.filename, "w");
+    if (_wrank == 0) {
+        if (strcmp(m->nswitch_histogram.filename, "stdout") == 0) {
+            PRINT0("Outputting the histogram to standard output\n\n");
+            m->nswitch_histogram.fp = stdout;
+        } else {
+            PRINT0("Writing the histogram to %s\n\n", m->nswitch_histogram.filename);
+            m->nswitch_histogram.fp = file_open_output(m->nswitch_histogram.filename, "w");
+            if (!m->nswitch_histogram.fp)
+                hawaii_fatal("Cannot open switch histogram '%s': %s", m->nswitch_histogram.filename,
+                             strerror(errno));
+        }
     }
 
      m->nswitch_histogram.h = gsl_histogram_alloc(m->nswitch_histogram.nbins);
@@ -3458,70 +3912,77 @@ void setup_nswitch_histogram_for_monomer(Monomer *m)
      m->nswitch_histogram.is_allocated = true;
 }
 
-void setup_jini_histogram_for_monomer(Monomer *m)
-{
-    if ((m->t != LINEAR_MOLECULE) && (m->t != LINEAR_MOLECULE_REQ_INTEGER) && (m->t != LINEAR_MOLECULE_REQ_HALFINTEGER)) {
-        INFO("jini histogram is not set up for monomer %d (%s)\n\n", m->index, display_monomer_type(m->t));
-        return;
-    }
+/** @brief Allocate local angular counts and open the shared output on rank zero. */
+static void setup_angular_momentum_histogram(const Monomer *monomer, const char *label, size_t bins,
+                                             double maximum, const char *filename,
+                                             gsl_histogram **histogram, FILE **output) {
+    if (!filename)
+        hawaii_fatal("Missing %s histogram filename for monomer %d", label, monomer->index);
+    PRINT0("Initializing %s angular momentum histogram for monomer %d (%s) "
+           "on [0, %.3e] hbar with %zu bins\n",
+           label, monomer->index, display_monomer_type(monomer->t), maximum, bins);
+    *histogram = gsl_histogram_alloc(bins);
+    if (!*histogram) hawaii_fatal("Cannot allocate %s angular momentum histogram", label);
+    if (gsl_histogram_set_ranges_uniform(*histogram, 0., maximum) != GSL_SUCCESS)
+        hawaii_fatal("Cannot set %s angular momentum histogram range", label);
 
-    if (m->jini_histogram_bins <= 0) m->jini_histogram_bins = DEFAULT_JINI_HISTOGRAM_BINS;
-    if (m->jini_histogram_max  <= 0) m->jini_histogram_max  = DEFAULT_JINI_HISTOGRAM_MAX;
-
-    assert(m->jini_histogram_filename != NULL);
-
-    PRINT0("Initializing histogram to store initial angular momenta values for monomer %d (%s) within the range [%.3e...%.3e] using %zu bins\n",
-            m->index, display_monomer_type(m->t), 0.0, m->jini_histogram_max, m->jini_histogram_bins);
-
-    if (strcmp(m->jini_histogram_filename, "stdout") == 0) {
-        PRINT0("Outputting the histogram to standard output\n\n");
-        m->fp_jini_histogram = stdout;
-    } else {
-        PRINT0("Writing the histogram to %s\n\n", m->jini_histogram_filename);
-        m->fp_jini_histogram = fopen(m->jini_histogram_filename, "w");
-    }
-
-    m->jini_histogram = gsl_histogram_alloc(m->jini_histogram_bins);
-    gsl_histogram_set_ranges_uniform(m->jini_histogram, 0, m->jini_histogram_max);
+    if (_wrank != 0 || !output) return;
+    PRINT0("Writing the histogram to %s\n\n", filename);
+    *output = strcmp(filename, "stdout") == 0 ? stdout : file_open_output(filename, "w");
+    if (!*output)
+        hawaii_fatal("Cannot open %s angular momentum histogram '%s': %s", label, filename,
+                     strerror(errno));
 }
 
-
-void setup_jfin_histogram_for_monomer(Monomer *m)
-{
-    if ((m->t != LINEAR_MOLECULE) && (m->t != LINEAR_MOLECULE_REQ_INTEGER) && (m->t != LINEAR_MOLECULE_REQ_HALFINTEGER)) {
-        INFO("jfin histogram is not set up for monomer %d (%s)\n\n", m->index, display_monomer_type(m->t));
-        return;
-    }
-    
-    if (m->jfin_histogram_bins <= 0) m->jfin_histogram_bins = DEFAULT_JFIN_HISTOGRAM_BINS;
-    if (m->jfin_histogram_max  <= 0) m->jfin_histogram_max  = DEFAULT_JFIN_HISTOGRAM_MAX;
-    
-    assert(m->jfin_histogram_filename != NULL);
-
-    PRINT0("Initializing histogram to store final angular momenta values for monomer %d (%s) within the range [%.3e...%.3e] using %zu bins\n",
-            m->index, display_monomer_type(m->t), 0.0, m->jfin_histogram_max, m->jfin_histogram_bins);
-
-    if (strcmp(m->jfin_histogram_filename, "stdout") == 0) {
-        PRINT0("Outputting the histogram to standard output\n\n");
-        m->fp_jfin_histogram = stdout;
-    } else {
-        PRINT0("Writing the histogram to %s\n\n", m->jfin_histogram_filename);
-        m->fp_jfin_histogram = fopen(m->jfin_histogram_filename, "w");
-    }
-
-    m->jfin_histogram = gsl_histogram_alloc(m->jfin_histogram_bins);
-    gsl_histogram_set_ranges_uniform(m->jfin_histogram, 0, m->jfin_histogram_max);
+/** @brief Allocate a histogram for initial angular momenta of a linear monomer. */
+static void init_jini_histogram(Monomer *m, bool open_output) {
+    if (!has_angular_histograms(m)) return;
+    if (m->jini_histogram_bins == 0) m->jini_histogram_bins = DEFAULT_JINI_HISTOGRAM_BINS;
+    if (m->jini_histogram_max <= 0.) m->jini_histogram_max = DEFAULT_JINI_HISTOGRAM_MAX;
+    setup_angular_momentum_histogram(m, "initial", m->jini_histogram_bins, m->jini_histogram_max,
+                                     m->jini_histogram_filename, &m->jini_histogram,
+                                     open_output ? &m->fp_jini_histogram : NULL);
 }
 
-void send_histogram_and_reset(gsl_histogram *h)
-{
-    MPI_Send(&h->n, 1, MPI_INT, 0, 0, MPI_COMM_WORLD);
-    MPI_Send(h->bin, h->n, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
+/** @brief Allocate a histogram for final angular momenta of a linear monomer. */
+static void init_jfin_histogram(Monomer *m, bool open_output) {
+    if (!has_angular_histograms(m)) return;
+    if (m->jfin_histogram_bins == 0) m->jfin_histogram_bins = DEFAULT_JFIN_HISTOGRAM_BINS;
+    if (m->jfin_histogram_max <= 0.) m->jfin_histogram_max = DEFAULT_JFIN_HISTOGRAM_MAX;
+    setup_angular_momentum_histogram(m, "final", m->jfin_histogram_bins, m->jfin_histogram_max,
+                                     m->jfin_histogram_filename, &m->jfin_histogram,
+                                     open_output ? &m->fp_jfin_histogram : NULL);
+}
+
+/** @brief Allocate and open the initial histogram for correlation and spectral runs. */
+void setup_jini_histogram_for_monomer(Monomer *m) {
+    init_jini_histogram(m, true);
+}
+
+/** @brief Allocate and open the final histogram for correlation and spectral runs. */
+void setup_jfin_histogram_for_monomer(Monomer *m) {
+    init_jfin_histogram(m, true);
+}
+
+/** @brief Allocate angular-momentum diagnostics and defer file creation for checkpoints. */
+static void flux_init_angular_histograms(MoleculeSystem *ms, bool open_outputs) {
+    init_jini_histogram(&ms->m1, open_outputs);
+    init_jfin_histogram(&ms->m1, open_outputs);
+    init_jini_histogram(&ms->m2, open_outputs);
+    init_jfin_histogram(&ms->m2, open_outputs);
+}
+
+/** @brief Send one rank's histogram bins to rank zero then reset the local counts. */
+void send_histogram_and_reset(gsl_histogram *h) {
+    if (h->n > INT_MAX) hawaii_fatal("Histogram exceeds the MPI count limit");
+    const int count = (int)h->n;
+    MPI_Send(&count, 1, MPI_INT, 0, 0, MPI_COMM_WORLD);
+    MPI_Send(h->bin, count, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
     gsl_histogram_reset(h);
 }
 
-void normalize_cfnc(CFnc *cf)
-{
+/** @brief Normalize a correlation by its zero-lag value and mark it as normalized. */
+void normalize_cfnc(CFnc *cf) {
     if (!cf->normalized) {
         for (size_t i = 0; i < cf->len; ++i) {
             cf->data[i] /= cf->ntraj;
@@ -3548,6 +4009,8 @@ CFnc calculate_correlation_and_save(MoleculeSystem *ms, CalcParams *params, doub
     assert(params->cvode_tolerance > 0);
     assert(params->niterations >= 1);
     assert(params->cf_filename != NULL);
+    if (_wrank == 0 && !check_pair_output_paths(ms, params->cf_filename, NULL, true))
+        hawaii_fatal("Invalid correlation output paths");
 
     Arena a = {0};
 
@@ -3559,15 +4022,15 @@ CFnc calculate_correlation_and_save(MoleculeSystem *ms, CalcParams *params, doub
         ms->m1.apply_requantization = true;
 	}
 
-    FILE *fp = NULL; 
-    if (_wrank == 0) {
-        fp = fopen(params->cf_filename, "w");
-        if (fp == NULL) { 
-            printf("ERROR: Could not open '%s' for writing! Exiting...\n", params->cf_filename);
-            exit(1);
+        FILE *fp = NULL;
+        if (_wrank == 0) {
+            fp = file_open_output(params->cf_filename, "w");
+            if (fp == NULL) {
+                printf("ERROR: Could not open '%s' for writing! Exiting...\n", params->cf_filename);
+                exit(1);
+            }
         }
-    } 
-   
+
     double pf_analytic = analytic_full_partition_function_by_V(ms, Temperature);
 
     if (params->partial_partition_function_ratio <= 0) {
@@ -3910,7 +4373,11 @@ if (_wrank > 0) {
             /* Preserve cumulative snapshots so disjoint iteration means can be recovered. */
             String_Builder checkpoint_name = {0};
             sb_append_format(&checkpoint_name, "%s.iter%04zu.txt", params->cf_filename, iter + 1);
-            FILE *checkpoint_fp = fopen(checkpoint_name.items, "w");
+            const bool checkpoint_allowed =
+                check_pair_output_paths(ms, params->cf_filename, checkpoint_name.items, true) &&
+                file_reserve_output(checkpoint_name.items);
+            FILE *checkpoint_fp =
+                checkpoint_allowed ? file_open_output(checkpoint_name.items, "w") : NULL;
             if (checkpoint_fp == NULL) {
                 fprintf(stderr, "ERROR: could not open correlation checkpoint '%s': %s\n",
                         checkpoint_name.items, strerror(errno));
@@ -3989,21 +4456,6 @@ void recv_histogram_and_append(Arena *a, int source, gsl_histogram **h)
     }
 }
 
-void gsl_fft_square(double *farr, size_t N) {
-    farr[0] = farr[0] * farr[0];
-    farr[N/2] = farr[N/2] * farr[N/2];
-
-    for (size_t i = 1; i < N/2; ++i) {
-        farr[i] = farr[i] * farr[i] + farr[N-i] * farr[N-i];
-    }
-}
-
-typedef struct {
-    double raw;
-    double windowed;
-    double fft;
-} ChannelPower;
-
 /* Transform one real time series into unnormalized one-sided FFT powers.
  * Optional diagnostic sums are left unweighted so callers preserve their
  * trajectory weights and spectral accumulation order.
@@ -4030,7 +4482,7 @@ static void transform_channel_power(double *channel, size_t nfft, double samplin
 
     int fft_status = gsl_fft_real_radix2_transform(channel, 1, nfft);
     if (fft_status != GSL_SUCCESS) hawaii_fatal("Channel FFT failed with status %d", fft_status);
-    gsl_fft_square(channel, nfft);
+    multiply_real_fft_by_conjugate(channel, channel, nfft);
 
     if (power != NULL) {
         power->fft = channel[0] + channel[nfft / 2];
@@ -4040,36 +4492,508 @@ static void transform_channel_power(double *channel, size_t nfft, double samplin
 
 #include "angles_handler.hpp"
 
-static void record_angular_momentum_histogram(Monomer *m, gsl_histogram **histogram)
-{
-    if (*histogram == NULL) return;
+/** @brief Include the current angular momentum of a monomer if the histogram is active. */
+static void record_angular_momentum_histogram(Monomer *monomer, gsl_histogram **histogram) {
+    if (!*histogram) return;
     double j[3];
-    j_monomer(m, j);
-    double magnitude = sqrt(j[0] * j[0] + j[1] * j[1] + j[2] * j[2]);
-    while (magnitude >= (*histogram)->range[(*histogram)->n]) {
-        *histogram = gsl_histogram_extend_right(*histogram, 5);
-    }
-    gsl_histogram_increment(*histogram, magnitude);
+    j_monomer(monomer, j);
+    flux_record_angular_momentum(histogram, sqrt(j[0] * j[0] + j[1] * j[1] + j[2] * j[2]));
 }
 
-SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSystem *ms, CalcParams *params, double Temperature) 
-/** 
- * @brief @ref calculate_spectral_function_using_prmu_representation_and_save
+/** @brief Send the initial and final angular momentum histograms for both monomers. */
+static void flux_send_angular_histograms(MoleculeSystem *ms) {
+    Monomer *monomers[] = {&ms->m1, &ms->m2};
+    for (size_t i = 0; i < sizeof(monomers) / sizeof(monomers[0]); ++i) {
+        Monomer *m = monomers[i];
+        if (m->jini_histogram) send_histogram_and_reset(m->jini_histogram);
+        if (m->jfin_histogram) send_histogram_and_reset(m->jfin_histogram);
+    }
+}
+
+/** @brief Merge a worker's angular momentum histograms into rank zero's bins. */
+static void flux_recv_angular_histograms(Arena *arena, int source, MoleculeSystem *ms) {
+    Monomer *monomers[] = {&ms->m1, &ms->m2};
+    for (size_t i = 0; i < sizeof(monomers) / sizeof(monomers[0]); ++i) {
+        Monomer *m = monomers[i];
+        if (m->jini_histogram) recv_histogram_and_append(arena, source, &m->jini_histogram);
+        if (m->jfin_histogram) recv_histogram_and_append(arena, source, &m->jfin_histogram);
+    }
+}
+
+/** @brief Write one normalized angular momentum histogram with its observed sample count. */
+static int write_angular_momentum_histogram(const Monomer *m, const char *label,
+                                            gsl_histogram *histogram, FILE *output) {
+    if (!histogram) return 0;
+    const double count = gsl_histogram_sum(histogram);
+    INFO("Writing %s angular momentum histogram for monomer %d (count=%.0f)\n", label, m->index,
+         count);
+    return write_histogram_ext(output, histogram, count) < 0;
+}
+
+/** @brief Publish the pooled initial and final angular momentum counts on rank zero. */
+static int flux_write_angular_histograms(MoleculeSystem *ms) {
+    const Monomer *monomers[] = {&ms->m1, &ms->m2};
+    int result = 0;
+    for (size_t i = 0; i < sizeof(monomers) / sizeof(monomers[0]); ++i) {
+        const Monomer *m = monomers[i];
+        result |=
+            write_angular_momentum_histogram(m, "initial", m->jini_histogram, m->fp_jini_histogram);
+        result |=
+            write_angular_momentum_histogram(m, "final", m->jfin_histogram, m->fp_jfin_histogram);
+    }
+    return result;
+}
+
+/** @brief Merge worker increments into the cumulative histograms on rank zero. */
+static void flux_merge_angular_histograms(MoleculeSystem *ms) {
+    if (_wrank != 0) {
+        flux_send_angular_histograms(ms);
+        return;
+    }
+
+    Arena scratch = {0};
+    for (int rank = 1; rank < _wsize; ++rank) {
+        const Arena_Mark mark = arena_snapshot(&scratch);
+        flux_recv_angular_histograms(&scratch, rank, ms);
+        arena_rewind(&scratch, mark);
+    }
+    arena_free(&scratch);
+}
+
+/** @brief Close the FLUX histogram files owned by rank zero. */
+static int flux_close_angular_histograms(MoleculeSystem *ms) {
+    FILE **files[] = {&ms->m1.fp_jini_histogram, &ms->m1.fp_jfin_histogram,
+                      &ms->m2.fp_jini_histogram, &ms->m2.fp_jfin_histogram};
+    int result = 0;
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        FILE **file = files[i];
+        if (*file && *file != stdout && fclose(*file) != 0) {
+            ERROR("Cannot close FLUX angular momentum histogram: %s\n", strerror(errno));
+            result = 1;
+        }
+        *file = NULL;
+    }
+    MPI_Bcast(&result, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    return result;
+}
+
+/**
+ * @brief Update the transverse moments of inertia of a requantized FLUX rotor.
  *
+ * The integer convention uses the nearest integer to the angular-momentum
+ * magnitude. The half-integer convention uses the magnitude plus one.
+ *
+ * @param[in,out] m Requantized linear rotor.
+ * @param[in] inertia Rigid-rotor moment of inertia in atomic units.
+ * @param[in] angular_momentum Angular-momentum magnitude in units of \f$\hbar\f$.
  */
-{
-    // TODO: should we do any M0/M2 estimates at the beginning and then show the convergence throughtout the iterations? 
+static void update_flux_rotor_inertia(Monomer *m, double inertia, double angular_momentum) {
+    const double kappa = m->t == LINEAR_MOLECULE_REQ_INTEGER
+                             ? find_closest_integer(angular_momentum)
+                             : angular_momentum + 1.;
+    const double effective_inertia = rotor_effective_inertia(inertia, m->DJ, kappa);
+    m->II[0] = effective_inertia;
+    m->II[1] = effective_inertia;
+}
+
+/** @brief Draw an incoming FLUX spectral encounter and clear its signal buffers. */
+static void sample_flux_spectrum(Trajectory *traj, const CalcParams *params, void *data) {
+    FluxSpectrumEncounter *encounter = data;
+    MoleculeSystem *ms = traj->ms;
+    const size_t nfft = params->MaxTrajectoryLength;
+
+    q_generator(ms, params);
+    ms->intermolecular_qp[IR] = params->R0;
+    p_generator(ms, encounter->temperature);
+
+    if (ms->intermolecular_qp[IPR] > 0.0) {
+        ms->intermolecular_qp[IPR] = -ms->intermolecular_qp[IPR];
+    }
+
+    // TODO: insert the correct distribution for fixed j
+    if (ms->m1.initial_j >= 0) {
+        assert((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER));
+
+        double j[3];
+        j_monomer(&ms->m1, j);
+        double jl = sqrt(j[0] * j[0] + j[1] * j[1] + j[2] * j[2]);
+        double scale = (jl > 1e-15) ? ms->m1.initial_j / jl : 0.0;
+
+        ms->m1.qp[IPPHI] *= scale;
+        ms->m1.qp[IPTHETA] *= scale;
+    }
+
+    if (ms->m2.initial_j >= 0) {
+        assert(false);
+    }
+
+    // Clear every attempt, including after a failed or rejected trajectory.
+    if (params->translational_envelope) {
+        memset(encounter->envelope, 0, encounter->channel_count * nfft * sizeof(double));
+    } else {
+        memset(encounter->dipx, 0, nfft * sizeof(double));
+        memset(encounter->dipy, 0, nfft * sizeof(double));
+        memset(encounter->dipz, 0, nfft * sizeof(double));
+    }
+    encounter->incoming_radial_speed = -ms->intermolecular_qp[IPR] / ms->mu;
+}
+
+/** @brief Record the sampled spectrum signal, including any free Poisson continuation. */
+static int propagate_flux_spectrum(Trajectory *traj, const CalcParams *params, bool first,
+                                   void *data) {
+    (void)first;
+    FluxSpectrumEncounter *encounter = data;
+    MoleculeSystem *ms = traj->ms;
+    const size_t nfft = params->MaxTrajectoryLength;
+    const size_t nchannels = encounter->channel_count;
+    double *dipx = encounter->dipx;
+    double *dipy = encounter->dipy;
+    double *dipz = encounter->dipz;
+    double t = 0.;
+    double tout = params->sampling_time;
+    int cvode_status = 0;
+
+    ms->m1.req_switch_counter = 0;
+    ms->m2.req_switch_counter = 0;
+
+    if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) ||
+        (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
+        memset(ms->m1.torque_cache, 0, ms->m1.torque_cache_len * sizeof(double));
+    }
+
+    double poisson_tmax = -1.0;
+    if (params->average_time_between_collisions > 0) {
+        poisson_tmax = generate_exponential_wait(params->average_time_between_collisions);
+    }
+
+    encounter->trajectory_weight = 1.0;
+
+    if (ms->m1.t != ATOM) {
+        Monomer *m = &ms->m1;
+
+        double jini[3];
+        j_monomer(m, jini);
+        double jini_len = sqrt(jini[0] * jini[0] + jini[1] * jini[1] + jini[2] * jini[2]);
+
+        if (m->DJ > 0) update_flux_rotor_inertia(m, encounter->rigid_inertia, jini_len);
+
+        // Apply requantization *after* the centrifugal distortion adjustment to the inertia tensor.
+        // If performed before, requantized angular momentum would be invalidated by inertia tensor
+        // adjustment (it's a minor thing, but could lead to confusing values in angular momentum
+        // histograms)
+        if (trajectory_apply_requantization(traj)) {
+            trajectory_reinit(traj);
+        }
+
+        j_monomer(m, jini);
+        jini_len = sqrt(jini[0] * jini[0] + jini[1] * jini[1] + jini[2] * jini[2]);
+
+        flux_record_angular_momentum(&ms->m1.jini_histogram, jini_len);
+
+        {
+            if ((params->even_j_spin_weight > 0) || (params->odd_j_spin_weight > 0)) {
+                switch (ms->m1.t) {
+                    case ATOM:
+                        assert(false);
+                    case LINEAR_MOLECULE:
+                        assert(false);
+                    case ROTOR:
+                        assert(false);
+                    case ROTOR_REQUANTIZED_ROTATION:
+                        assert(false);
+                    case LINEAR_MOLECULE_REQ_HALFINTEGER: {
+                        int j_int = round(jini_len - 1.5);
+                        encounter->trajectory_weight = (j_int % 2 == 0) ? params->even_j_spin_weight
+                                                                        : params->odd_j_spin_weight;
+                        break;
+                    }
+                    case LINEAR_MOLECULE_REQ_INTEGER: {
+                        assert(false);
+                    }
+                    default:
+                        UNREACHABLE("trajectory weight assignment");
+                }
+            }
+        }
+    }
+
+    record_angular_momentum_histogram(&ms->m2, &ms->m2.jini_histogram);
+
+    // flag to update the inertia tensor based on the angular momentum when the requantization is
+    // turned on
+    bool is_requantization_enabled_this_step = false;
+
+    size_t step_counter = 0;
+    for (; step_counter < params->MaxTrajectoryLength;
+         ++step_counter, tout += params->sampling_time) {
+        cvode_status = make_step(traj, tout, &t);
+        if (cvode_status) {
+            printf("CVODE ERROR: status =  %d\n", cvode_status);
+            break;
+        }
+
+        // 28.05.2025
+        // when 'apply_requantization' is enabled, 'is_requantization_enable_this_step' is set true.
+        // On the next iteration in 'make_step', requantization is applied and the CVode state is
+        // reset. Since the CVode state has just been reset at the end of 'make_step', updating
+        // inertia tensor at this specific moment is unlikely to introduce any problems
+        if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) ||
+            (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
+            if (is_requantization_enabled_this_step && (ms->m1.DJ > 0)) {
+                Monomer *m = &ms->m1;
+
+                double j[3];
+                j_monomer(m, j);
+                double jlen = sqrt(j[0] * j[0] + j[1] * j[1] + j[2] * j[2]);
+
+                update_flux_rotor_inertia(m, encounter->rigid_inertia, jlen);
+            }
+
+            double torq = torque_monomer(&ms->m1);
+            ms->m1.torque_cache[step_counter % ms->m1.torque_cache_len] = torq;
+
+            is_requantization_enabled_this_step = false;
+
+            bool all_less_than_limit = true;
+            bool all_more_than_limit = true;
+            for (size_t i = 0; i < ms->m1.torque_cache_len; ++i) {
+                torq = ms->m1.torque_cache[i];
+
+                if (torq > ms->m1.torque_limit) all_less_than_limit = false;
+                if (torq < ms->m1.torque_limit) all_more_than_limit = false;
+
+                // early exit
+                if (!all_less_than_limit && !all_more_than_limit) break;
+            }
+
+            if (all_less_than_limit) {
+                if (!ms->m1.apply_requantization) {
+                    ms->m1.apply_requantization = true;
+                    is_requantization_enabled_this_step = true;
+                    ms->m1.req_switch_counter++;
+                }
+            } else if (all_more_than_limit) {
+                if (ms->m1.apply_requantization) {
+                    ms->m1.apply_requantization = false;
+                    ms->m1.req_switch_counter++;
+                }
+            }
+        }
+
+        extract_q_and_write_into_ms(ms);
+        if (params->translational_envelope) {
+            // A callback that fails to write a channel must not reuse
+            // values from an earlier point on this trajectory.
+            for (size_t k = 0; k < nchannels; ++k) {
+                encounter->envelope_sample[k] = NAN;
+            }
+            int envelope_status = params->envelope_callback(ms->intermediate_q, nchannels,
+                                                            encounter->envelope_sample);
+            if (envelope_status != 0) {
+                hawaii_fatal("Envelope callback failed with status %d at trajectory sample %zu",
+                             envelope_status, step_counter);
+            }
+            for (size_t k = 0; k < nchannels; ++k) {
+                if (!isfinite(encounter->envelope_sample[k])) {
+                    hawaii_fatal("Envelope callback returned a nonfinite value for channel %zu at "
+                                 "sample %zu",
+                                 k, step_counter);
+                }
+                encounter->envelope[k * nfft + step_counter] = encounter->envelope_sample[k];
+            }
+        } else {
+            double dipt[3] = {NAN, NAN, NAN};
+            (*dipole_1)(ms->intermediate_q, dipt);
+            if (!isfinite(dipt[0]) || !isfinite(dipt[1]) || !isfinite(dipt[2]))
+                hawaii_fatal("FLUX dipole callback returned a nonfinite value at sample %zu",
+                             step_counter);
+
+            dipx[step_counter] = dipt[0];
+            dipy[step_counter] = dipt[1];
+            dipz[step_counter] = dipt[2];
+        }
+
+        if (ms->intermolecular_qp[IR] > params->R0) break;
+    }
+
+    if (cvode_status) {
+        printf("Caught CVode error. Resampling new conditions...\n");
+        return FLUX_ENCOUNTER_RETRY;
+    }
+
+    if (ms->intermolecular_qp[IR] < params->R0 &&
+        !params->allow_truncating_trajectories_at_length_limit) {
+        printf("FLUX trajectory reached MAXTRAJECTORYLENGTH before leaving R0. "
+               "Resampling conditions.\n");
+        return FLUX_ENCOUNTER_RETRY;
+    }
+
+    if (ms->m1.t != ATOM) {
+        // this call is probably not needed and performed just in case
+        trajectory_apply_requantization(traj);
+
+        double jfin[3];
+        j_monomer(&ms->m1, jfin);
+        double jfinl = sqrt(jfin[0] * jfin[0] + jfin[1] * jfin[1] + jfin[2] * jfin[2]);
+
+        flux_record_angular_momentum(&ms->m1.jfin_histogram, jfinl);
+    }
+
+    record_angular_momentum_histogram(&ms->m2, &ms->m2.jfin_histogram);
+
+    if (ms->m1.nswitch_histogram.is_allocated) {
+        if (ms->m1.req_switch_counter >
+            ms->m1.nswitch_histogram.h->range[ms->m1.nswitch_histogram.h->n]) {
+            ms->m1.nswitch_histogram.h = gsl_histogram_extend_right(
+                ms->m1.nswitch_histogram.h,
+                ms->m1.req_switch_counter -
+                    ms->m1.nswitch_histogram.h->range[ms->m1.nswitch_histogram.h->n] + 1);
+        }
+
+        gsl_histogram_increment(ms->m1.nswitch_histogram.h, ms->m1.req_switch_counter);
+    }
+
+    if (poisson_tmax > 0.0) {
+        assert((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) ||
+               (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER));
+
+        double psi0, ppsi;
+        // Phi, Theta are saved within the rotation matrices of angles_handler
+        compute_psi_ppsi_for_linear_molecule(ms->m1.qp[IPHI], ms->m1.qp[IPPHI], ms->m1.qp[ITHETA],
+                                             ms->m1.qp[IPTHETA], &psi0, &ppsi);
+
+        if (fabs(ppsi) < 1e-14) {
+            // when ppsi = 0 (J = 0) the dipole remains stationary, we maintain its initial
+            // orientation as determined by the numerically calculated part of the trajectory
+            while ((tout < poisson_tmax) && (step_counter < params->MaxTrajectoryLength)) {
+                const size_t previous = step_counter ? step_counter - 1 : 0;
+                dipx[step_counter] = dipx[previous];
+                dipy[step_counter] = dipy[previous];
+                dipz[step_counter] = dipz[previous];
+
+                step_counter++;
+                tout += params->sampling_time;
+            }
+        } else {
+            if (!isfinite(psi0)) {
+                printf("INFO: nonfinite Poisson continuation phase. Resampling conditions...\n");
+                return FLUX_ENCOUNTER_RETRY;
+            }
+
+            double tini = tout; // initial time for analytic solution of dynamic equation
+
+            while ((tout < poisson_tmax) && (step_counter < params->MaxTrajectoryLength)) {
+                ms->intermolecular_qp[IR] += ms->intermolecular_qp[IPR] / ms->mu * (tout - tini);
+                double psit =
+                    psi0 + ppsi / ms->m1.II[0] * (tout - tini); // should we wrap it around 2*Pi?
+
+                double dipmol[3];
+                dipmol[0] = mu_CO * cos(psit);
+                dipmol[1] = mu_CO * sin(psit);
+                dipmol[2] = 0.0;
+
+                double diplab[3];
+                rotate_to_lab_for_linear_molecule(dipmol, diplab);
+                if (!isfinite(diplab[0]) || !isfinite(diplab[1]) || !isfinite(diplab[2])) {
+                    printf("ERROR: nonfinite dipole in Poisson continuation. Resampling "
+                           "conditions...\n");
+                    return FLUX_ENCOUNTER_RETRY;
+                }
+
+                dipx[step_counter] = diplab[0];
+                dipy[step_counter] = diplab[1];
+                dipz[step_counter] = diplab[2];
+
+                step_counter++;
+                tout += params->sampling_time;
+            }
+        }
+
+        if ((tout < poisson_tmax) && !params->allow_truncating_trajectories_at_length_limit) {
+            printf("INFO: trajectory exceeds maximum length. Insufficient memory allocated for "
+                   "storing dipole."
+                   "The Fouier transform of the dipole for this trajectory will be skipped.\n"
+                   "Consider increasing MaxTrajectoryLength to include longer trajectories in the "
+                   "cumulative result. Continuing...\n");
+            return FLUX_ENCOUNTER_RETRY;
+        }
+
+        while (ms->intermolecular_qp[IR] >
+               encounter->radius_histogram->range[encounter->radius_histogram->n]) {
+            int bins_to_add = 10;
+            encounter->radius_histogram =
+                gsl_histogram_extend_right(encounter->radius_histogram, bins_to_add);
+            //       _wrank, encounter->radius_histogram->range[0],
+            //       encounter->radius_histogram->range[encounter->radius_histogram->n]);
+        }
+
+        gsl_histogram_increment(encounter->radius_histogram, ms->intermolecular_qp[IR]);
+    }
+    return FLUX_ENCOUNTER_READY;
+}
+
+/** @brief Add the weighted power of one accepted encounter to the spectral sum. */
+static void accumulate_flux_spectrum(Trajectory *traj, const CalcParams *params, void *data) {
+    (void)traj;
+    FluxSpectrumEncounter *encounter = data;
+    const size_t nfft = params->MaxTrajectoryLength;
+    const size_t nchannels = encounter->channel_count;
+
+    if (params->translational_envelope) {
+        for (size_t k = 0; k < nchannels; ++k) {
+            double *channel = encounter->envelope + k * nfft;
+            ChannelPower power;
+            transform_channel_power(channel, nfft, params->sampling_time, params->envelope_window,
+                                    params->envelope_diagnostics ? &power : NULL);
+            if (params->envelope_diagnostics) {
+                encounter->diagnostic_power.raw +=
+                    encounter->incoming_radial_speed * power.raw * encounter->trajectory_weight;
+                encounter->diagnostic_power.windowed += encounter->incoming_radial_speed *
+                                                        power.windowed *
+                                                        encounter->trajectory_weight;
+                encounter->diagnostic_power.fft += encounter->incoming_radial_speed * power.fft /
+                                                   nfft * encounter->trajectory_weight;
+            }
+            for (size_t i = 0; i < encounter->frequency_count; ++i) {
+                encounter->power_sum[i] += encounter->coefficient *
+                                           encounter->incoming_radial_speed * channel[i] *
+                                           encounter->trajectory_weight;
+            }
+        }
+    } else {
+        transform_channel_power(encounter->dipx, nfft, params->sampling_time,
+                                ENVELOPE_WINDOW_KAISER, NULL);
+        transform_channel_power(encounter->dipy, nfft, params->sampling_time,
+                                ENVELOPE_WINDOW_KAISER, NULL);
+        transform_channel_power(encounter->dipz, nfft, params->sampling_time,
+                                ENVELOPE_WINDOW_KAISER, NULL);
+
+        for (size_t i = 0; i < encounter->frequency_count; ++i) {
+            encounter->power_sum[i] +=
+                encounter->coefficient * encounter->incoming_radial_speed *
+                (encounter->dipx[i] + encounter->dipy[i] + encounter->dipz[i]) *
+                encounter->trajectory_weight;
+        }
+    }
+}
+
+/** @brief Run the FLUX spectrum calculation and write cumulative MPI checkpoints. */
+static SFnc run_flux_spectrum(Trajectory *traj, CalcParams *params, double Temperature) {
+    MoleculeSystem *ms = traj->ms;
+    // TODO: should we do any M0/M2 estimates at the beginning and then show the convergence
+    // throughtout the iterations?
     const size_t nchannels = params->translational_envelope ? params->envelope_channels : 0;
     const size_t nfft = params->MaxTrajectoryLength;
     if (params->translational_envelope) {
         if (nchannels == 0 || params->envelope_callback == NULL) {
-            hawaii_fatal("Translational envelopes require positive ENVELOPE_CHANNELS and an envelope callback");
+            hawaii_fatal("Translational envelopes require positive ENVELOPE_CHANNELS and an "
+                         "envelope callback");
         }
         if (nfft < 2 || (nfft & (nfft - 1)) != 0 || nfft > INT_MAX) {
-            hawaii_fatal("Translational envelopes require a power-of-two MaxTrajectoryLength between 2 and INT_MAX");
+            hawaii_fatal("Translational envelopes require a power-of-two MaxTrajectoryLength "
+                         "between 2 and INT_MAX");
         }
-        if (nchannels > SIZE_MAX / sizeof(double) ||
-            nfft > SIZE_MAX / sizeof(double) / nchannels) {
+        if (nchannels > SIZE_MAX / sizeof(double) || nfft > SIZE_MAX / sizeof(double) / nchannels) {
             hawaii_fatal("Translational envelope buffer size overflows");
         }
         if (params->envelope_window != ENVELOPE_WINDOW_KAISER &&
@@ -4093,13 +5017,17 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
     assert(params->cvode_tolerance > 0);
     assert(params->total_trajectories > 0);
     assert(params->niterations >= 1);
+    const size_t iterations = params->niterations < params->total_trajectories
+                                  ? params->niterations
+                                  : params->total_trajectories;
     assert(params->R0 > 0);
     assert(params->ApproximateFrequencyMax > 0);
     assert(params->sf_filename != NULL);
-    
+
     Arena a = {0};
-    
-    if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
+
+    if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) ||
+        (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
         assert(ms->m1.torque_cache_len > 0);
         assert(ms->m1.torque_limit > 0);
 
@@ -4107,55 +5035,50 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
         ms->m1.apply_requantization = true;
     }
 
-
-    FILE *fp = NULL; 
+    FILE *fp = NULL;
     if (_wrank == 0) {
-        fp = fopen(params->sf_filename, "w");
-        if (fp == NULL) { 
-            printf("ERROR: Could not open '%s' for writing! Exiting...\n", params->sf_filename);
-            exit(1);
-        }
-    } 
+        fp = file_open_output(params->sf_filename, "w");
+        if (fp == NULL) hawaii_fatal("Cannot open FLUX spectrum '%s'", params->sf_filename);
+    }
 
-    double frequency_step = 1.0 / (params->sampling_time * ATU) / LightSpeed_cm / params->MaxTrajectoryLength; // cm^-1
-    double theoretical_frequency_max = 1.0 / (LightSpeed * 100.0 * params->sampling_time * ATU) / 2.0; // cm^-1
+    double frequency_step =
+        1.0 / (params->sampling_time * ATU) / LightSpeed_cm / params->MaxTrajectoryLength; // cm^-1
+    double theoretical_frequency_max =
+        1.0 / (LightSpeed * 100.0 * params->sampling_time * ATU) / 2.0; // cm^-1
 
     if (params->ApproximateFrequencyMax > theoretical_frequency_max) {
-        PRINT0("ERROR: Requested maximum frequency (%.3e) should be less than 1/2 of the maximum signal frequency, which is (%.3e)\n",
-                params->ApproximateFrequencyMax, theoretical_frequency_max);
+        PRINT0("ERROR: Requested maximum frequency (%.3e) should be less than 1/2 of the maximum "
+               "signal frequency, which is (%.3e)\n",
+               params->ApproximateFrequencyMax, theoretical_frequency_max);
         exit(1);
     }
 
-    size_t frequency_array_length = (int) (params->ApproximateFrequencyMax / frequency_step) + 1; 
+    size_t frequency_array_length = (int)(params->ApproximateFrequencyMax / frequency_step) + 1;
     double max_frequency = frequency_step * (frequency_array_length - 1);
-
 
     PRINT0("\n\n");
     PRINT0("------------------------------------------------------------------------\n");
-    PRINT0("Calculating spectral function using pr/mu representation at T = %.2f using following parameters:\n", Temperature);
+    PRINT0("Flux-based spectrum settings\n");
 
     _print0_margin = 4;
-    PRINT0("trajectories to be calculated (total_trajectories):                       %zu\n",  params->total_trajectories);
-    PRINT0("# of iterations that the calculation is divided into (niterations):       %zu\n",  params->niterations);
-    PRINT0("maximum length of trajectory (MaxTrajectoryLength):                       %zu samples\n",  params->MaxTrajectoryLength);
-    PRINT0("sampling time of dipole on trajectory (sampling_time):                    %.2f a.t.u.\n", params->sampling_time);
-    PRINT0("initial intermolecular distance (R0):                                     %.2f a.u.\n", params->R0);
-    PRINT0("CVode tolerance:                                                          %.3e\n", params->cvode_tolerance);
-    PRINT0("approximate maximum frequency:                                            %.3e cm-1\n", params->ApproximateFrequencyMax);
-    
-    if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
+    PRINT0("Spectrum output = %s\n", params->sf_filename);
+    PRINT0("Iterations = %zu\n", iterations);
+    PRINT0("Requested maximum frequency = %.3e cm-1\n", params->ApproximateFrequencyMax);
+
+    if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) ||
+        (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
         PRINT0("\n");
 
         if (ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) {
-            PRINT0("Applying requantization to nearest integer for the 1st monomer (%s)\n", display_monomer_type(ms->m1.t));
+            PRINT0("Applying requantization to nearest integer for the 1st monomer (%s)\n",
+                   display_monomer_type(ms->m1.t));
         } else if (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER) {
             PRINT0("Applying requantization to nearest half-integer for the 1st monomer (%s)\n", display_monomer_type(ms->m1.t));
         }
         PRINT0("limiting value of torque (torque_limit):                                  %.3e a.u.\n", ms->m1.torque_limit);
         PRINT0("torque cache length to turn on/off the requantization (torque_cache_len): %zu samples\n", ms->m1.torque_cache_len);
-
     }
-        
+
     setup_nswitch_histogram_for_monomer(&ms->m1);
     
     if ((ms->m2.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m2.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
@@ -4164,24 +5087,13 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
     
     setup_nswitch_histogram_for_monomer(&ms->m2);
 
-    setup_jini_histogram_for_monomer(&ms->m1);
-    setup_jfin_histogram_for_monomer(&ms->m1);
-
-    setup_jini_histogram_for_monomer(&ms->m2); 
-    setup_jfin_histogram_for_monomer(&ms->m2);
-
-    gsl_rng *gsl_rng_state = NULL;
     gsl_histogram *R_histogram = NULL;
 
     if (params->average_time_between_collisions > 0) {
-        PRINT0("The trajectory will be cut off based on free path time sampled from a Poisson distribution\n");
-        PRINT0("average time between collisions (in Poisson distribution): %.3e a.t.u. = %.3e ns\n", 
-               params->average_time_between_collisions, params->average_time_between_collisions*ATU*1e9); 
-    
-        gsl_rng_env_setup();
-    
-        gsl_rng_state = gsl_rng_alloc(gsl_rng_mt19937);
-        gsl_rng_set(gsl_rng_state, ms->seed);
+        PRINT0("Sampling exponential Poisson free-flight times with mtwist\n");
+        PRINT0("Mean time between collisions: %.3e a.t.u. = %.3e ns\n",
+               params->average_time_between_collisions,
+               params->average_time_between_collisions * ATU * 1e9);
 
         PRINT0("Initializing histogram to store maximum intermolecular distances (R) within the range [%.3e...%.3e] using %d bins\n",
                params->R0, R_HISTOGRAM_MAX, R_HISTOGRAM_BINS);
@@ -4202,13 +5114,11 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
         assert(false);
     }
 
-    // These are the 'default' inertia tensor values, corresponding to centrifugal distortion correction equal to zero 
-    // for J = 0. When inertia tensor values are corrected to account for centrifugal distortion, the rotational constant B 
-    // is calculated using these saved inertia tensor values.
-    double IIini_m1[3];
-    IIini_m1[0] = ms->m1.II[0];
-    IIini_m1[1] = ms->m1.II[1];
-    IIini_m1[2] = ms->m1.II[2];
+    // These are the 'default' inertia tensor values, corresponding to centrifugal distortion
+    // correction equal to zero for J = 0. When inertia tensor values are corrected to account for
+    // centrifugal distortion, the rotational constant B is calculated using these saved inertia
+    // tensor values.
+    const double rigid_inertia = ms->m1.II[0];
     if (ms->m1.DJ > 0) {
         assert((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER));
         PRINT0("An effective rotational constant (which accounts for centrifugal distortion) will be used. "
@@ -4254,7 +5164,6 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
 
     double *envelope = NULL;
     double *envelope_sample = NULL;
-    double diagnostic_raw = 0.0, diagnostic_windowed = 0.0, diagnostic_fft = 0.0;
     if (params->translational_envelope) {
         envelope = calloc(nchannels * nfft, sizeof(double));
         envelope_sample = malloc(nchannels * sizeof(double));
@@ -4263,8 +5172,6 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
                          nchannels, nfft);
         }
     }
-
-    size_t local_ntrajectories = params->total_trajectories / params->niterations / _wsize;
 
     // Cartesian and envelope buffers are disjoint; envelope-only models
     // need neither dipole callbacks nor storage for Cartesian dipoles.
@@ -4288,31 +5195,27 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
     };
 
     SFnc sf_total = {
-        .nu          = linspace(0.0, max_frequency, frequency_array_length),
-        .data        = (double*) malloc(frequency_array_length*sizeof(double)),
-        .len         = frequency_array_length,
-        .capacity    = frequency_array_length,
-        .ntraj       = 0,
-        .Temperature = Temperature, 
+        .nu = linspace(0.0, max_frequency, frequency_array_length),
+        .data = (double *)malloc(frequency_array_length * sizeof(double)),
+        .len = frequency_array_length,
+        .capacity = frequency_array_length,
+        .ntraj = 0,
+        .Temperature = Temperature,
     };
-    memset(sf_total.data, 0, frequency_array_length*sizeof(double)); 
-    
-    String_Builder sb_datetime = {};
+    memset(sf_total.data, 0, frequency_array_length * sizeof(double));
 
-    Trajectory traj = init_trajectory(ms, params->cvode_tolerance);
-    traj.check_energy_conservation = false;
-
-    
     double prelim_M0 = NAN, prelim_M2 = NAN;
     if (params->translational_envelope) {
-        PRINT0("Skipping preliminary Cartesian-dipole M0/M2 estimates for translational envelopes.\n");
+        PRINT0(
+            "Skipping preliminary Cartesian-dipole M0/M2 estimates for translational envelopes.\n");
     } else {
         if (params->partial_partition_function_ratio == 0 &&
             (params->initialM0_npoints > 0 || params->initialM2_npoints > 0)) {
             PRINT0("\n\n");
-            INFO("No value of the ratio of partial partition function (ppf) to full partition function is provided\n");
+            INFO("No value of the ratio of partial partition function (ppf) to full partition "
+                 "function is provided\n");
             PRINT0("Invoking estimation of ppf using adaptive Monte Carlo integration\n");
-    
+
             double pf_analytic = analytic_full_partition_function_by_V(ms, Temperature);
             PRINT0("Full partition function Q/V = %.12lf\n", pf_analytic);
 
@@ -4320,32 +5223,36 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
             assert(params->sampler_Rmax > 0);
 
             double hep_ppf, hep_ppf_err;
-            c_mpi_perform_integration(ms, INTEGRAND_PF, params, Temperature, 15, 2e6, &hep_ppf, &hep_ppf_err);
+            c_mpi_perform_integration(ms, INTEGRAND_PF, params, Temperature, 15, 2e6, &hep_ppf,
+                                      &hep_ppf_err);
 
             PRINT0("Partial partition function Qp/V = %.12lf\n", hep_ppf);
-        
+
             double ppf_ratio = hep_ppf / pf_analytic;
             PRINT0("Ratio of partial partition to full partition function: %.5e\n\n", ppf_ratio);
-    
+
             params->partial_partition_function_ratio = ppf_ratio;
         }
 
         if (params->initialM0_npoints > 0) {
             PRINT0("\n\n");
-            PRINT0("Running preliminary calculation of M0 to test the sampler and dipole function...\n");
+            PRINT0("Running preliminary calculation of M0 to test the sampler and dipole "
+                   "function...\n");
             PRINT0("The estimate will be based on %zu points\n\n", params->initialM0_npoints);
 
             double prelim_M0std;
             mpi_calculate_M0(ms, params, Temperature, &prelim_M0, &prelim_M0std);
-            PRINT0("M0 = %.10e +/- %.10e [%.10e ... %.10e]\n", prelim_M0, prelim_M0std, prelim_M0 - prelim_M0std, prelim_M0 + prelim_M0std);
-            PRINT0("Error: %.3f%%\n\n", prelim_M0std/prelim_M0 * 100.0);
+            PRINT0("M0 = %.10e +/- %.10e [%.10e ... %.10e]\n", prelim_M0, prelim_M0std,
+                   prelim_M0 - prelim_M0std, prelim_M0 + prelim_M0std);
+            PRINT0("Error: %.3f%%\n\n", prelim_M0std / prelim_M0 * 100.0);
         }
 
         if (params->initialM2_npoints > 0) {
             double prelim_M2std;
             mpi_calculate_M2(ms, params, Temperature, &prelim_M2, &prelim_M2std);
-            PRINT0("M2 = %.10e +/- %.10e [%.10e ... %.10e]\n", prelim_M2, prelim_M2std, prelim_M2 - prelim_M2std, prelim_M2 + prelim_M2std);
-            PRINT0("Error: %.3f%%\n\n", prelim_M2std/prelim_M2 * 100.0);
+            PRINT0("M2 = %.10e +/- %.10e [%.10e ... %.10e]\n", prelim_M2, prelim_M2std,
+                   prelim_M2 - prelim_M2std, prelim_M2 + prelim_M2std);
+            PRINT0("Error: %.3f%%\n\n", prelim_M2std / prelim_M2 * 100.0);
         }
     }
 
@@ -4353,554 +5260,166 @@ SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSyst
     // so we could clean up the memory reserved during each iteration
     Arena_Mark iter_mark = arena_snapshot(&a);
 
-    for (size_t iter = 0; iter < params->niterations; ++iter) {
-        memset(sf_iter.data, 0, frequency_array_length*sizeof(double));
-    
-        int cvode_status = 0; 
-        double t, tout;
-            
-if (_wrank > 0) {
-        for (size_t traj_counter = 0; traj_counter < local_ntrajectories; ) 
-        {
-            q_generator(ms, params);
-            ms->intermolecular_qp[IR] = params->R0;
-            p_generator(ms, Temperature);
+    FluxSpectrumEncounter encounter = {
+        .temperature = Temperature,
+        .rigid_inertia = rigid_inertia,
+        .coefficient = SF_COEFF,
+        .channel_count = nchannels,
+        .frequency_count = frequency_array_length,
+        .dipx = dipx,
+        .dipy = dipy,
+        .dipz = dipz,
+        .envelope = envelope,
+        .envelope_sample = envelope_sample,
+        .power_sum = sf_iter.data,
+        .radius_histogram = R_histogram,
+    };
+    const FluxEncounterOps spectrum = {
+        .sample = sample_flux_spectrum,
+        .propagate = propagate_flux_spectrum,
+        .accumulate = accumulate_flux_spectrum,
+    };
 
-            if (ms->intermolecular_qp[IPR] > 0.0) {
-                ms->intermolecular_qp[IPR] = -ms->intermolecular_qp[IPR]; 
+    const double run_start = MPI_Wtime();
+    for (size_t iter = 0; iter < iterations; ++iter) {
+        const double iteration_start = MPI_Wtime();
+        const size_t block_count = flux_quota(params->total_trajectories, iterations, iter);
+        memset(sf_iter.data, 0, frequency_array_length * sizeof(double));
+
+        if (_wrank > 0) {
+            const size_t local_count = flux_quota(block_count, _wsize - 1, _wrank - 1);
+            const int status = flux_collect(traj, params, &spectrum, &encounter, local_count);
+            if (status < 0)
+                hawaii_fatal("FLUX spectrum trajectory setup failed with status %d", status);
+
+            MPI_Send(sf_iter.data, frequency_array_length, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
+
+            if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) ||
+                (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
+                // printf("[%d] sending %lf switch values\n", _wrank,
+                // gsl_histogram_sum(nswitch_histogram));
+                send_histogram_and_reset(ms->m1.nswitch_histogram.h);
             }
 
-            // TODO: insert the correct distribution for fixed j
-            if (ms->m1.initial_j >= 0) {
-                assert((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER));
+            flux_send_angular_histograms(ms);
 
-                double j[3];
-                j_monomer(&ms->m1, j);
-                double jl = sqrt(j[0]*j[0] + j[1]*j[1] + j[2]*j[2]);
-                double scale = (jl > 1e-15) ? ms->m1.initial_j / jl : 0.0;
-
-                ms->m1.qp[IPPHI] *= scale;
-                ms->m1.qp[IPTHETA] *= scale; 
-            } 
-
-            if (ms->m2.initial_j >= 0) {
-                assert(false);
-            }
-
-            // Clear every attempt, including after a failed or rejected trajectory.
-            if (params->translational_envelope) {
-                memset(envelope, 0, nchannels * nfft * sizeof(double));
-            } else {
-                memset(dipx, 0, nfft * sizeof(double));
-                memset(dipy, 0, nfft * sizeof(double));
-                memset(dipz, 0, nfft * sizeof(double));
-            }
-            double pr_mu = -ms->intermolecular_qp[IPR] / ms->mu;
-           
-            Array qp0 = arena_create_array(&a, ms->QP_SIZE);
-            get_qp_from_ms(ms, &qp0);
-            set_initial_condition(&traj, qp0);
-
-            t    = 0.0;
-            tout = params->sampling_time;
-
-            ms->m1.req_switch_counter = 0;
-            ms->m2.req_switch_counter = 0;
-
-            if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
-                ms->m1.torque_cache = (double*) arena_alloc(&a, ms->m1.torque_cache_len*sizeof(double));
-                memset(ms->m1.torque_cache, 0, ms->m1.torque_cache_len * sizeof(double));
-            }
-
-            double poisson_tmax = -1.0;
             if (params->average_time_between_collisions > 0) {
-                poisson_tmax = gsl_ran_exponential(gsl_rng_state, params->average_time_between_collisions);
-                //printf("selected poisson_tmax = %.3e\n", poisson_tmax);
+                MPI_Send(&encounter.radius_histogram->n, 1, MPI_INT, 0, 0, MPI_COMM_WORLD);
+                MPI_Send(encounter.radius_histogram->bin, encounter.radius_histogram->n, MPI_DOUBLE,
+                         0, 0, MPI_COMM_WORLD);
+                gsl_histogram_reset(encounter.radius_histogram);
             }
-                
-            double trajectory_weight = 1.0;
+        } else {
 
-            if (ms->m1.t != ATOM) {
-                Monomer *m = &ms->m1;
+            MPI_Status status;
 
-                double jini[3];
-                j_monomer(m, jini);
-                double jini_len = sqrt(jini[0]*jini[0] + jini[1]*jini[1] + jini[2]*jini[2]);
+            for (int i = 1; i < _wsize; ++i) {
+                memset(sf_iter.data, 0, frequency_array_length * sizeof(double));
+                MPI_Recv(sf_iter.data, frequency_array_length, MPI_DOUBLE, MPI_ANY_SOURCE, 0,
+                         MPI_COMM_WORLD, &status);
 
-                if (m->DJ > 0) {
-                    double Bini_cm = Planck/(8.0*M_PI*M_PI*IIini_m1[0]*AMU*ALU*ALU) / LightSpeed_cm; // cm-1
-                    double Beff_cm = Bini_cm - 2*m->DJ*(jini_len + 1)*(jini_len + 1); 
-                    // printf("INITIAL SETTING: J = %lf => B_eff(CO) = %.5e\n", jini_len, Beff_cm);
-    
-                    double IIeff = Planck/(8.0*M_PI*M_PI*Beff_cm*LightSpeed*100)/AMU/ALU/ALU;
-                    // printf("II = %.10e => IIeff = %.10e\n", II_CO, IIeff); 
-                    m->II[0] = IIeff;
-                    m->II[1] = IIeff;
+                for (size_t j = 0; j < frequency_array_length; ++j) {
+                    sf_total.data[j] += sf_iter.data[j];
                 }
-               
-                // Apply requantization *after* the centrifugal distortion adjustment to the inertia tensor. 
-                // If performed before, requantized angular momentum would be invalidated by inertia tensor adjustment 
-                // (it's a minor thing, but could lead to confusing values in angular momentum histograms)   
-                if (trajectory_apply_requantization(&traj)) {
-                    trajectory_reinit(&traj);
-                }
-                
-                j_monomer(m, jini);
-                jini_len = sqrt(jini[0]*jini[0] + jini[1]*jini[1] + jini[2]*jini[2]);
 
-                if (ms->m1.jini_histogram != NULL) {
-                    if (jini_len > ms->m1.jini_histogram->range[ms->m1.jini_histogram->n]) {
-                        ms->m1.jini_histogram = gsl_histogram_extend_right(ms->m1.jini_histogram, jini_len - ms->m1.jini_histogram->range[ms->m1.jini_histogram->n] + 1);
-                        printf("[%d] INFO: extending histogram of initial angular momentum to [%.3e ... %.3e]\n",
-                               _wrank, ms->m1.jini_histogram->range[0], ms->m1.jini_histogram->range[ms->m1.jini_histogram->n]); 
-                    }
+                Arena_Mark recv_mark = arena_snapshot(&a);
 
-                    gsl_histogram_increment(ms->m1.jini_histogram, jini_len);
+                if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) ||
+                    (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
+                    recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m1.nswitch_histogram.h);
                 }
-            
-                trajectory_weight = 1.0;
-                {
-                    if ((params->even_j_spin_weight > 0) || (params->odd_j_spin_weight > 0)) {
-                        switch (ms->m1.t) {
-                            case ATOM: assert(false);
-                            case LINEAR_MOLECULE: assert(false);
-                            case ROTOR: assert(false);
-                            case ROTOR_REQUANTIZED_ROTATION: assert(false);
-                            case LINEAR_MOLECULE_REQ_HALFINTEGER: {
-                              int j_int = round(jini_len - 1.5);
-                              trajectory_weight = (j_int % 2 == 0) ? params->even_j_spin_weight : params->odd_j_spin_weight;
-                              //printf("jini_len = %.5f, j_int = %d\n", jini_len, j_int);
-                              break;
-                            }
-                            case LINEAR_MOLECULE_REQ_INTEGER: {
-                              assert(false);
-                            }
-                            default: UNREACHABLE("trajectory weight assignment"); 
-                        }
-                    }
+
+                flux_recv_angular_histograms(&a, status.MPI_SOURCE, ms);
+
+                if (params->average_time_between_collisions > 0) {
+                    recv_histogram_and_append(&a, status.MPI_SOURCE, &encounter.radius_histogram);
                 }
+
+                arena_rewind(&a, recv_mark);
             }
-            
-            record_angular_momentum_histogram(&ms->m2, &ms->m2.jini_histogram);
+            sf_total.ntraj += block_count;
 
-            // flag to update the inertia tensor based on the angular momentum when the requantization is turned on
-            bool is_requantization_enabled_this_step = false;
-            
-            size_t step_counter = 0;
-            for ( ; step_counter < params->MaxTrajectoryLength; ++step_counter, tout += params->sampling_time) {
-                cvode_status = make_step(&traj, tout, &t);
-                if (cvode_status) {
-                    printf("CVODE ERROR: status =  %d\n", cvode_status);
-                    break;
-                }
+            if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) ||
+                (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
+                double count = gsl_histogram_sum(ms->m1.nswitch_histogram.h);
+                INFO("writing normalized histogram of number of angular momentum switches for 1st "
+                     "monomer (# elements = %d):\n",
+                     (int)count);
 
-                // 28.05.2025
-                // when 'apply_requantization' is enabled, 'is_requantization_enable_this_step' is set true.
-                // On the next iteration in 'make_step', requantization is applied and the CVode state is reset.
-                // Since the CVode state has just been reset at the end of 'make_step', updating inertia tensor
-                // at this specific moment is unlikely to introduce any problems
-                if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
-                    if (is_requantization_enabled_this_step && (ms->m1.DJ > 0)) {
-                        Monomer *m = &ms->m1;
+                _print0_suppress_info = true;
+                int nchars = write_histogram_ext(ms->m1.nswitch_histogram.fp,
+                                                 ms->m1.nswitch_histogram.h, count);
+                _print0_suppress_info = false;
 
-                        double j[3];
-                        j_monomer(m, j);
-                        double jlen = sqrt(j[0]*j[0] + j[1]*j[1] + j[2]*j[2]);
-    
-                        double Bini_cm = Planck/(8.0*M_PI*M_PI*IIini_m1[0]*AMU*ALU*ALU) / LightSpeed_cm; // cm-1
-                        double Beff_cm = Bini_cm - 2*m->DJ*(jlen + 1)*(jlen + 1); 
-                        // printf("req_switch_counter = %d, J = %lf => B_eff(CO) = %.5e\n", req_switch_counter, jlen, Beff_cm);
-    
-                        double IIeff = Planck/(8.0*M_PI*M_PI*Beff_cm*LightSpeed*100)/AMU/ALU/ALU;
-                        // printf("II = %.10e => IIeff = %.10e\n", II_CO, IIeff); 
-                        m->II[0] = IIeff;
-                        m->II[1] = IIeff;
-                    }
-                    
-                    double torq = torque_monomer(&ms->m1);
-                    ms->m1.torque_cache[step_counter % ms->m1.torque_cache_len] = torq;
-                    //printf("%10.1lf \t %12.10lf \t %12.5e \t %12.5e\n", t, ms->intermolecular_qp[IR], j, torq);
-                    
-                    is_requantization_enabled_this_step = false;
-
-                    bool all_less_than_limit = true;
-                    bool all_more_than_limit = true;
-                    for (size_t i = 0; i < ms->m1.torque_cache_len; ++i) {
-                        torq = ms->m1.torque_cache[i];
-
-                        if (torq > ms->m1.torque_limit) all_less_than_limit = false;
-                        if (torq < ms->m1.torque_limit) all_more_than_limit = false;
-
-                        // early exit
-                        if (!all_less_than_limit && !all_more_than_limit) break;
-                    }
-
-                    if (all_less_than_limit) {
-                        if (!ms->m1.apply_requantization) {
-                            ms->m1.apply_requantization = true;
-                            is_requantization_enabled_this_step = true;
-                            ms->m1.req_switch_counter++;
-                        }
-                    } else if (all_more_than_limit) {
-                        if (ms->m1.apply_requantization) {
-                            ms->m1.apply_requantization = false;
-                            ms->m1.req_switch_counter++;
-                        }
-                    }
-                }
-
-                extract_q_and_write_into_ms(ms);
-                if (params->translational_envelope) {
-                    // A callback that fails to write a channel must not reuse
-                    // values from an earlier point on this trajectory.
-                    for (size_t k = 0; k < nchannels; ++k) envelope_sample[k] = NAN;
-                    int envelope_status = params->envelope_callback(ms->intermediate_q, nchannels, envelope_sample);
-                    if (envelope_status != 0) {
-                        hawaii_fatal("Envelope callback failed with status %d at trajectory sample %zu",
-                                     envelope_status, step_counter);
-                    }
-                    for (size_t k = 0; k < nchannels; ++k) {
-                        if (!isfinite(envelope_sample[k])) {
-                            hawaii_fatal("Envelope callback returned a nonfinite value for channel %zu at sample %zu",
-                                         k, step_counter);
-                        }
-                        envelope[k * nfft + step_counter] = envelope_sample[k];
-                    }
-                } else {
-                    double dipt[3];
-                    (*dipole_1)(ms->intermediate_q, dipt);
-                    if (isnan(dipt[0]) || isnan(dipt[1]) || isnan(dipt[2])) {
-                        printf("ERROR: one of the components of the dipole is corrupted!\n");
-                        printf("The initial phase-point for broken trajectory is:\n");
-
-                        Array qp = arena_create_array(&a, ms->QP_SIZE);
-                        get_qp_from_ms(ms, &qp);
-                        for (size_t i = 0; i < ms->QP_SIZE; ++i) {
-                            printf("%.10e ", qp.data[i]);
-                        }
-                        printf("\n");
-
-                        continue;
-                    }
-
-                    dipx[step_counter] = dipt[0];
-                    dipy[step_counter] = dipt[1];
-                    dipz[step_counter] = dipt[2];
-                }
-
-                //printf("%zu: t = %.2f, R = %.3e\n", step_counter, t, ms->intermolecular_qp[IR]);
-                // printf("t = %.2f, R = %.3e, dipx = %.3e, dipy = %.3e, dipz = %.3e\n", t, ms->intermolecular_qp[IR], dipx[step_counter], dipy[step_counter], dipz[step_counter]); 
-                if (ms->intermolecular_qp[IR] > params->R0) break;
+                INFO("wrote %d characters to %s (histogram count = %d)\n\n", nchars,
+                     ms->m1.nswitch_histogram.filename, (int)count);
             }
 
-            if (cvode_status) {
-                printf("Caught CVode error. Resampling new conditions...\n");
-                continue;
-            }
-            
-            // if we hit this 'if', it means that the length of the trajectory turned out to be longer
-            // than MaxTrajectoryLength. Not sure if it's a good idea to add this trajectory to the
-            // result, but it probably does not matter, because for reasonably large MaxTrajectoryLength
-            // there will be only a few of those long-living metastable trajectories. 
-            // The decision to include trajectory in this case is left to the caller of the function. 
-            if (ms->intermolecular_qp[IR] < params->R0) {
-                if (!params->allow_truncating_trajectories_at_length_limit) { 
-                    printf("INFO: trajectory exceeds maximum length. Insufficient memory allocated for storing dipole. "
-                            "The Fouier transform of the dipole for this trajectory will be skipped.\n"
-                            "Consider increasing MaxTrajectoryLength to include longer trajectories in the cumulative result. Continuing...\n"); 
-                    continue;
-                }
-            }
-                
-            if (ms->m1.t != ATOM) {
-                // this call is probably not needed and performed just in case
-                trajectory_apply_requantization(&traj);
+            if (flux_write_angular_histograms(ms))
+                hawaii_fatal("Cannot write FLUX angular momentum histograms");
 
-                double jfin[3];
-                j_monomer(&ms->m1, jfin);
-                double jfinl = sqrt(jfin[0]*jfin[0] + jfin[1]*jfin[1] + jfin[2]*jfin[2]);
+            if (params->average_time_between_collisions > 0) {
+                double count = gsl_histogram_sum(encounter.radius_histogram);
+                printf("INFO: Normalized histogram of final intermolecular distances where "
+                       "trajectories are terminated (# elements = %d):\n",
+                       (int)count);
 
-                if (ms->m1.jfin_histogram != NULL) {
-                    while (jfinl > ms->m1.jfin_histogram->range[ms->m1.jfin_histogram->n]) {
-                        int bins_to_add = 5;
-                        ms->m1.jfin_histogram = gsl_histogram_extend_right(ms->m1.jfin_histogram, bins_to_add);
-                        printf("[%d] INFO: extending histogram of final angular momentum to [%.3e ... %.3e]\n",
-                               _wrank, ms->m1.jfin_histogram->range[0], ms->m1.jfin_histogram->range[ms->m1.jfin_histogram->n]); 
-                    }
-
-                    gsl_histogram_increment(ms->m1.jfin_histogram, jfinl);
-                }
-            }
-                            
-            record_angular_momentum_histogram(&ms->m2, &ms->m2.jfin_histogram);
-
-            if (ms->m1.nswitch_histogram.is_allocated) {
-                if (ms->m1.req_switch_counter > ms->m1.nswitch_histogram.h->range[ms->m1.nswitch_histogram.h->n]) {
-                    ms->m1.nswitch_histogram.h = gsl_histogram_extend_right(ms->m1.nswitch_histogram.h, 
-                                                                            ms->m1.req_switch_counter - ms->m1.nswitch_histogram.h->range[ms->m1.nswitch_histogram.h->n] + 1);
-                }
-                
-                gsl_histogram_increment(ms->m1.nswitch_histogram.h, ms->m1.req_switch_counter);
-            }
-            
-            if (poisson_tmax > 0.0) {
-                assert((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER));
-
-                double psi0, ppsi;
-                // Phi, Theta are saved within the rotation matrices of angles_handler
-                compute_psi_ppsi_for_linear_molecule(ms->m1.qp[IPHI], ms->m1.qp[IPPHI], ms->m1.qp[ITHETA], ms->m1.qp[IPTHETA], &psi0, &ppsi);
-
-                if (fabs(ppsi) < 1e-14) {
-                    // when ppsi = 0 (J = 0) the dipole remains stationary, we maintain its initial orientation as determined by the 
-                    // numerically calculated part of the trajectory 
-                    while ((tout < poisson_tmax) && (step_counter < params->MaxTrajectoryLength)) {
-                        dipx[step_counter] = dipx[step_counter - 1];
-                        dipy[step_counter] = dipy[step_counter - 1];
-                        dipz[step_counter] = dipz[step_counter - 1];
-
-                        step_counter++;
-                        tout += params->sampling_time;
-                    } 
-                } else {
-                    if (isnan(psi0)) { 
-                        printf("INFO: caught a NaN value of psi0. Continuing...\n");
-                        continue;
-                    } 
-
-                    double tini = tout; // initial time for analytic solution of dynamic equation 
-                    
-                    while ((tout < poisson_tmax) && (step_counter < params->MaxTrajectoryLength)) {
-                        ms->intermolecular_qp[IR] += ms->intermolecular_qp[IPR]/ms->mu * (tout - tini); 
-                        double psit = psi0 + ppsi/ms->m1.II[0]*(tout - tini); // should we wrap it around 2*Pi? 
-                        
-                        double dipmol[3];
-                        dipmol[0] = mu_CO*cos(psit);
-                        dipmol[1] = mu_CO*sin(psit);
-                        dipmol[2] = 0.0;
-
-                        double diplab[3];
-                        rotate_to_lab_for_linear_molecule(dipmol, diplab);
-
-                        dipx[step_counter] = diplab[0];
-                        dipy[step_counter] = diplab[1];
-                        dipz[step_counter] = diplab[2];
-                        //printf("tout = %.5f, diplab = %.10e, %.10e, %.10e\n", tout, diplab[0], diplab[1], diplab[2]);
-                        
-                        step_counter++; 
-                        tout += params->sampling_time; 
+                for (size_t i = 0; i < encounter.radius_histogram->n; ++i) {
+                    if (gsl_histogram_get(encounter.radius_histogram, i) > 0) {
+                        printf("  %.5e %.3e\n", encounter.radius_histogram->range[i],
+                               gsl_histogram_get(encounter.radius_histogram, i) / count);
                     }
                 }
-
-                if ((tout < poisson_tmax) && !params->allow_truncating_trajectories_at_length_limit) {
-                    printf("INFO: trajectory exceeds maximum length. Insufficient memory allocated for storing dipole."
-                           "The Fouier transform of the dipole for this trajectory will be skipped.\n"
-                           "Consider increasing MaxTrajectoryLength to include longer trajectories in the cumulative result. Continuing...\n"); 
-                    continue;
-                }         
-
-                //printf("the trajectory ended with Rfin = %.3e\n", ms->intermolecular_qp[IR]);
-   
-                while (ms->intermolecular_qp[IR] > R_histogram->range[R_histogram->n]) {
-                    int bins_to_add = 10;
-                    R_histogram = gsl_histogram_extend_right(R_histogram, bins_to_add);
-                    //printf("[%d] INFO: extending intermolecular distance histogram (R_histogram) to [%.3e ... %.3e]\n", 
-                    //       _wrank, R_histogram->range[0], R_histogram->range[R_histogram->n]);
-                }
-
-                gsl_histogram_increment(R_histogram, ms->intermolecular_qp[IR]);
+                printf("=======================================\n");
+                printf("\n\n");
             }
 
+            double M0_est =
+                compute_Mn_from_sf_using_classical_detailed_balance(sf_total, 0) / sf_total.ntraj;
+            double M2_est =
+                compute_Mn_from_sf_using_classical_detailed_balance(sf_total, 2) / sf_total.ntraj;
+
+            PRINT0("ITERATION %zu/%zu: accumulated %zu trajectories. Saving temporary result to "
+                   "'%s'\n",
+                   iter + 1, iterations, (size_t)sf_total.ntraj, params->sf_filename);
 
             if (params->translational_envelope) {
-                for (size_t k = 0; k < nchannels; ++k) {
-                    double *channel = envelope + k * nfft;
-                    ChannelPower power;
-                    transform_channel_power(channel, nfft, params->sampling_time, params->envelope_window,
-                                            params->envelope_diagnostics ? &power : NULL);
-                    if (params->envelope_diagnostics) {
-                        diagnostic_raw += pr_mu * power.raw * trajectory_weight;
-                        diagnostic_windowed += pr_mu * power.windowed * trajectory_weight;
-                        diagnostic_fft += pr_mu * power.fft / nfft * trajectory_weight;
-                    }
-                    for (size_t i = 0; i < frequency_array_length; ++i) {
-                        sf_iter.data[i] += SF_COEFF * pr_mu * channel[i] * trajectory_weight;
-                    }
-                }
+                PRINT0("ENVELOPE M0 ESTIMATE FROM SF: %.5e, M2 ESTIMATE FROM SF: %.5e\n", M0_est,
+                       M2_est);
             } else {
-                transform_channel_power(dipx, nfft, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
-                transform_channel_power(dipy, nfft, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
-                transform_channel_power(dipz, nfft, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
-              
-                for (size_t i = 0; i < frequency_array_length; ++i) {
-                    sf_iter.data[i] += SF_COEFF * pr_mu * (dipx[i] + dipy[i] + dipz[i]) * trajectory_weight;
+                if (params->initialM0_npoints > 0) {
+                    PRINT0(
+                        "M0 ESTIMATE FROM SF: %.5e, PRELIMINARY M0 ESTIMATE: %.5e, diff: %.3f%%\n",
+                        M0_est, prelim_M0, (M0_est - prelim_M0) / prelim_M0 * 100.0);
+                } else {
+                    PRINT0("M0 ESTIMATE FROM SF: %.5e\n", M0_est);
                 }
-
+                if (params->initialM2_npoints > 0) {
+                    PRINT0("M2 ESTIMATE FROM SF: %.5e, PRELIMINARY M2 ESTIMATE: %.5e, diff: "
+                           "%.3f%%\n",
+                           M2_est, prelim_M2, (M2_est - prelim_M2) / prelim_M2 * 100.0);
+                } else {
+                    PRINT0("M2 ESTIMATE FROM SF: %.5e\n", M2_est);
+                }
             }
 
-            traj_counter++;
-          } 
-            
-          MPI_Send(sf_iter.data, frequency_array_length, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
-  
-          if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
-              // printf("[%d] sending %lf switch values\n", _wrank, gsl_histogram_sum(nswitch_histogram));
-              send_histogram_and_reset(ms->m1.nswitch_histogram.h);
-          } 
-              
-          if (ms->m1.jini_histogram != NULL) send_histogram_and_reset(ms->m1.jini_histogram);
-          if (ms->m1.jfin_histogram != NULL) send_histogram_and_reset(ms->m1.jfin_histogram);
-          if (ms->m2.jini_histogram != NULL) send_histogram_and_reset(ms->m2.jini_histogram);
-          if (ms->m2.jfin_histogram != NULL) send_histogram_and_reset(ms->m2.jfin_histogram);
+            write_spectral_function_ext(fp, sf_total);
+            report_iteration_time(iteration_start, run_start);
 
-          if (params->average_time_between_collisions > 0) {
-              MPI_Send(&R_histogram->n, 1, MPI_INT, 0, 0, MPI_COMM_WORLD);
-              MPI_Send(R_histogram->bin, R_histogram->n, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
-              gsl_histogram_reset(R_histogram);
-          }
-} else {
-          /* MASTER CODE */
-          assert(_wsize > 1);
-
-          MPI_Status status;
-
-          for (int i = 1; i < _wsize; ++i) {
-              memset(sf_iter.data, 0, frequency_array_length*sizeof(double));
-              MPI_Recv(sf_iter.data, frequency_array_length, MPI_DOUBLE, MPI_ANY_SOURCE, 0, MPI_COMM_WORLD, &status);
-
-			  for (size_t j = 0; j < frequency_array_length; ++j) {
-			  	sf_total.data[j] += sf_iter.data[j];
-			  }
-
-              sf_total.ntraj += local_ntrajectories;
-
-              Arena_Mark recv_mark = arena_snapshot(&a);
-                  
-              if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
-                  recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m1.nswitch_histogram.h);
-              }
-                  
-              if (ms->m1.jini_histogram != NULL) {
-                  recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m1.jini_histogram);
-              }
-              if (ms->m1.jfin_histogram != NULL) {
-                  recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m1.jfin_histogram);
-              }
-              if (ms->m2.jini_histogram != NULL) {
-                  recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m2.jini_histogram);
-              }
-              if (ms->m2.jfin_histogram != NULL) {
-                  recv_histogram_and_append(&a, status.MPI_SOURCE, &ms->m2.jfin_histogram);
-              }
-
-              if (params->average_time_between_collisions > 0) {
-                  recv_histogram_and_append(&a, status.MPI_SOURCE, &R_histogram);
-              }
-                  
-              arena_rewind(&a, recv_mark);
-          }
-
-          if ((ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER)) {
-              double count = gsl_histogram_sum(ms->m1.nswitch_histogram.h);
-              INFO("writing normalized histogram of number of angular momentum switches for 1st monomer (# elements = %d):\n", (int) count);
-
-              _print0_suppress_info = true;
-              int nchars = write_histogram_ext(ms->m1.nswitch_histogram.fp, ms->m1.nswitch_histogram.h, count);
-              _print0_suppress_info = false;
-            
-              INFO("wrote %d characters to %s (histogram count = %d)\n\n", nchars, ms->m1.nswitch_histogram.filename, (int) count);
-          }
-
-          if ((ms->m1.t == LINEAR_MOLECULE) || (ms->m1.t == LINEAR_MOLECULE_REQ_HALFINTEGER) || (ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER)) { 
-              double count = gsl_histogram_sum(ms->m1.jini_histogram);
-              printf("INFO: Writing normalized histogram of initial angular momenta values for 1st monomer: (# elements of %d)\n", (int) count);
-              write_histogram_ext(ms->m1.fp_jini_histogram, ms->m1.jini_histogram, count);
-              
-              count = gsl_histogram_sum(ms->m1.jfin_histogram);
-              printf("INFO: Writing normalized histogram of final angular momenta values for 1st monomer: (# elements of %d)\n", (int) count);
-              write_histogram_ext(ms->m1.fp_jfin_histogram, ms->m1.jfin_histogram, count);
-          }
-          
-          if ((ms->m2.t == LINEAR_MOLECULE) || (ms->m2.t == LINEAR_MOLECULE_REQ_HALFINTEGER) || (ms->m2.t == LINEAR_MOLECULE_REQ_INTEGER)) { 
-              double count = gsl_histogram_sum(ms->m2.jini_histogram);
-              printf("INFO: Writing normalized histogram of initial angular momenta values for 2nd monomer: (# elements of %d)\n", (int) count);
-              write_histogram_ext(ms->m2.fp_jini_histogram, ms->m2.jini_histogram, count);
-              
-              count = gsl_histogram_sum(ms->m2.jfin_histogram);
-              printf("INFO: Writing normalized histogram of final angular momenta values for 2nd monomer: (# elements of %d)\n", (int) count);
-              write_histogram_ext(ms->m2.fp_jfin_histogram, ms->m2.jfin_histogram, count);
-          }
-
-
-          if (params->average_time_between_collisions > 0) {
-              double count = gsl_histogram_sum(R_histogram);
-              printf("INFO: Normalized histogram of final intermolecular distances where trajectories are terminated (# elements = %d):\n",
-                     (int) count);
-
-              for (size_t i = 0; i < R_histogram->n; ++i) {
-                  if (gsl_histogram_get(R_histogram, i) > 0) {
-                    printf("  %.5e %.3e\n", R_histogram->range[i], gsl_histogram_get(R_histogram, i)/count);
-                  }
-              }
-              printf("=======================================\n");
-              printf("\n\n");
-          }
-          
-          double M0_est = compute_Mn_from_sf_using_classical_detailed_balance(sf_total, 0) / sf_total.ntraj;
-          double M2_est = compute_Mn_from_sf_using_classical_detailed_balance(sf_total, 2) / sf_total.ntraj;
-
-          printf("ITERATION %zu/%zu: accumulated %d trajectories. Saving temporary result to '%s'\n", 
-                  iter+1, params->niterations, (int)sf_total.ntraj, params->sf_filename);
-
-          time_t current_rawtime;
-          time(&current_rawtime);
-          double elapsed_since_begin = difftime(current_rawtime, ms->init_rawtime);  
-          
-          sb_reset(&sb_datetime);
-          sb_append_seconds_as_datetime_string(&sb_datetime, elapsed_since_begin);
-          
-          if (iter == 0) {
-              printf("TIME ELAPSED SINCE BEGIN: %s\n", sb_datetime.items);  
-          } else {
-              printf("TIME ELAPSED SINCE BEGIN: %s, ", sb_datetime.items);
-             
-              double elapsed_since_last_iter = difftime(current_rawtime, ms->temp_rawtime);
-              sb_reset(&sb_datetime);
-              sb_append_seconds_as_datetime_string(&sb_datetime, elapsed_since_last_iter);
-              printf("ELAPSED SINCE LAST ITERATION: %s\n", sb_datetime.items);  
-          }
-
-          ms->temp_rawtime = current_rawtime;
-
-          if (params->translational_envelope) {
-              printf("ENVELOPE M0 ESTIMATE FROM SF: %.5e, M2 ESTIMATE FROM SF: %.5e\n\n", M0_est, M2_est);
-          } else {
-              if (params->initialM0_npoints > 0) {
-                  printf("M0 ESTIMATE FROM SF: %.5e, PRELIMINARY M0 ESTIMATE: %.5e, diff: %.3f%%\n", M0_est, prelim_M0, (M0_est - prelim_M0)/prelim_M0*100.0);
-              } else {
-                  printf("M0 ESTIMATE FROM SF: %.5e\n", M0_est);
-              }
-              if (params->initialM2_npoints > 0) {
-                  printf("M2 ESTIMATE FROM SF: %.5e, PRELIMINARY M2 ESTIMATE: %.5e, diff: %.3f%%\n\n", M2_est, prelim_M2, (M2_est - prelim_M2)/prelim_M2*100.0);
-              } else {
-                  printf("M2 ESTIMATE FROM SF: %.5e\n\n", M2_est);
-              }
-          }
-
-          write_spectral_function_ext(fp, sf_total);
-
-          arena_rewind(&a, iter_mark);
-      }
+            arena_rewind(&a, iter_mark);
+        }
     }
 
-    sb_free(&sb_datetime);
-
-    if (gsl_rng_state != NULL) gsl_rng_free(gsl_rng_state);
-    if (R_histogram != NULL) gsl_histogram_free(R_histogram);
+    if (encounter.radius_histogram != NULL) gsl_histogram_free(encounter.radius_histogram);
+    if (fp != NULL && fclose(fp) != 0)
+        hawaii_fatal("Cannot close spectrum '%s'", params->sf_filename);
 
     if (params->translational_envelope && params->envelope_diagnostics) {
         printf("ENVELOPE_DIAGNOSTIC {\"rank\":%d,\"channels\":%zu,\"raw_power\":%.17g,"
-               "\"windowed_power\":%.17g,\"fft_power\":%.17g,\"M0_conversion_per_trajectory\":%.17g,\"window\":\"%s\"}\n",
-               _wrank, nchannels, diagnostic_raw, diagnostic_windowed, diagnostic_fft,
+               "\"windowed_power\":%.17g,\"fft_power\":%.17g,\"M0_conversion_per_trajectory\":%."
+               "17g,\"window\":\"%s\"}\n",
+               _wrank, nchannels, encounter.diagnostic_power.raw,
+               encounter.diagnostic_power.windowed, encounter.diagnostic_power.fft,
                SF_COEFF * Moment_SF_Coeff / (LightSpeed_cm * ATU * params->sampling_time),
                params->envelope_window == ENVELOPE_WINDOW_KAISER ? "kaiser" : "none");
     }
@@ -4911,15 +5430,260 @@ if (_wrank > 0) {
     free(dipz);    
     arena_free(&a);
 
-    for (size_t i = 0; i < frequency_array_length; ++i) {
-        sf_total.data[i] /= sf_total.ntraj;
+    if (_wrank == 0) {
+        for (size_t i = 0; i < frequency_array_length; ++i) {
+            sf_total.data[i] /= sf_total.ntraj;
+        }
     }
 
     return sf_total;
 }
 
+/**
+ * @brief Reject a Poisson setup that would retry every trajectory at the time limit.
+ *
+ * The smallest positive mt_drand value is 2^-32. Twice the nominal final
+ * sample time bounds the accumulated grid conservatively under round-to-nearest.
+ * Compare by division so the grid bound itself cannot overflow.
+ */
+static void validate_poisson_waits(const CalcParams *params, const double *means, size_t count,
+                                   const char *keyword) {
+    double smallest_mean = DBL_MAX;
+    for (size_t i = 0; i < count; ++i) {
+        if (!isfinite(means[i]) || means[i] < 0.)
+            hawaii_fatal("%s requires finite, nonnegative means in atomic time units", keyword);
+        smallest_mean = fmin(smallest_mean, means[i]);
+    }
+    if (!count || smallest_mean == 0. || params->allow_truncating_trajectories_at_length_limit)
+        return;
+
+    const double shortest_wait = smallest_mean * -log1p(-0x1p-32);
+    const double grid_increments = (double)params->MaxTrajectoryLength + 1.;
+    if (shortest_wait / (2. * grid_increments) > params->sampling_time)
+        hawaii_fatal("%s leaves no waiting time that can fit in MAXTRAJECTORYLENGTH at this "
+                     "SAMPLING_TIME",
+                     keyword);
+}
+
+static const char gordon_linewidth_filename[] = "linewidths";
+
+/** @brief Store the cumulative Gordon table in a private snapshot. */
+static bool write_gordon_table(const char *snapshot, const char *table, size_t bytes) {
+    FILE *output = checkpoint_open_file(snapshot, gordon_linewidth_filename);
+    if (!output) return false;
+    const bool complete = fwrite(table, 1, bytes, output) == bytes;
+    return fclose(output) == 0 && complete;
+}
+
+/** @brief Write the current rotor histograms in the standard jini/jfin format. */
+static bool write_gordon_histograms(const char *snapshot, const Monomer *rotor) {
+    const char *names[] = {DEFAULT_JINI_HISTOGRAM_FILENAME1, DEFAULT_JFIN_HISTOGRAM_FILENAME1};
+    const char *labels[] = {"initial", "final"};
+    gsl_histogram *histograms[] = {rotor->jini_histogram, rotor->jfin_histogram};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        FILE *output = checkpoint_open_file(snapshot, names[i]);
+        if (!output) return false;
+        const int result =
+            write_angular_momentum_histogram(rotor, labels[i], histograms[i], output);
+        if (fclose(output) != 0 || result) return false;
+    }
+    return true;
+}
+
+/** @brief Publish the linewidths and histograms after the same completed line. */
+static bool save_gordon_checkpoint(Checkpoint *checkpoint, const Monomer *rotor, const char *table,
+                                   size_t bytes) {
+    char *snapshot = checkpoint_start(checkpoint);
+    if (!snapshot) return false;
+    if (write_gordon_table(snapshot, table, bytes) && write_gordon_histograms(snapshot, rotor))
+        return checkpoint_publish(checkpoint, snapshot);
+
+    const int error = errno;
+    checkpoint_discard(checkpoint, snapshot);
+    errno = error;
+    return false;
+}
+
+/**
+ * @brief Compute impact HWHM for each requested R(J) of a linear rotor.
+ *
+ * Integrate independent scattering draws across ranks and publish each completed
+ * line with its cumulative histograms. Keep the formatted linewidth table in memory
+ * so each checkpoint preserves the two-column output format.
+ * @param temperature Gas temperature in kelvin.
+ */
+static int run_gordon_linewidths(Trajectory *trajectory, const CalcParams *params,
+                                 double temperature, const char *directory,
+                                 const char *linewidth_path) {
+    MoleculeSystem *ms = trajectory->ms;
+    const size_t ranks = (size_t)_wsize;
+    const size_t rank = (size_t)_wrank;
+    const size_t samples_per_j = params->total_trajectories;
+    const size_t local_samples = flux_quota(samples_per_j, ranks, rank);
+    const double sigma = sqrt(temperature / (kBinv_Hartree * ms->mu));
+    const double mean_speed = sqrt(8. / M_PI) * sigma;
+
+    const size_t iterations = params->gordon_j_max - params->gordon_j_min + 1;
+    PRINT0("\nGordon linewidth settings\n");
+    PRINT0("  Lines: R(%zu) through R(%zu) (%zu iterations)\n", params->gordon_j_min,
+           params->gordon_j_max, iterations);
+    PRINT0("  Trajectories per rank per line: %zu%s\n", samples_per_j / ranks,
+           samples_per_j % ranks ? " or one more" : "");
+    gordon_log_settings(params, trajectory->stop_time, mean_speed);
+
+    Checkpoint *checkpoint = NULL;
+    FILE *output = NULL;
+    char *table = NULL;
+    size_t bytes = 0;
+    if (rank == 0) {
+        const CheckpointFile files[] = {
+            {gordon_linewidth_filename, linewidth_path},
+            {DEFAULT_JINI_HISTOGRAM_FILENAME1, histogram_file_path(ms->m1.jini_histogram_filename)},
+            {DEFAULT_JFIN_HISTOGRAM_FILENAME1, histogram_file_path(ms->m1.jfin_histogram_filename)},
+        };
+        checkpoint = checkpoint_create(directory, GORDON_CHECKPOINT_SELECTOR, "Gordon", files,
+                                       sizeof(files) / sizeof(files[0]));
+        output = open_memstream(&table, &bytes);
+        if (!output || gordon_write_header(output, temperature, params->gordon_pressure_torr))
+            hawaii_fatal("Cannot prepare Gordon linewidth table");
+    }
+
+    int result = 0;
+    const double run_start = MPI_Wtime();
+    for (size_t iter = 0; iter < iterations; ++iter) {
+        const size_t j = params->gordon_j_min + iter;
+        const double iteration_start = MPI_Wtime();
+        PRINT0("\nITERATION %zu/%zu: R(%zu)\n", iter + 1, iterations, j);
+        if (rank == 0) fflush(stdout);
+        GordonLineStats local = {0};
+        int status = gordon_sample_collisions(trajectory, params, sigma, j, local_samples, &local);
+        MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if (status < 0) {
+            ERROR("Gordon trajectory setup failed with status %d\n", status);
+            report_iteration_time(iteration_start, run_start);
+            result = 1;
+            break;
+        }
+
+        GordonLineStats total;
+        MPI_Reduce(local.sums, total.sums, GORDON_SUM_COUNT, MPI_DOUBLE, MPI_SUM, 0,
+                   MPI_COMM_WORLD);
+        MPI_Reduce(local.maxima, total.maxima, GORDON_MAX_COUNT, MPI_DOUBLE, MPI_MAX, 0,
+                   MPI_COMM_WORLD);
+        MPI_Reduce(local.counts, total.counts, GORDON_COUNT, MPI_UINT64_T, MPI_SUM, 0,
+                   MPI_COMM_WORLD);
+        flux_merge_angular_histograms(ms);
+        if (rank == 0) {
+            result = gordon_write_line(output, params, temperature, mean_speed, j, &total);
+            if (!result && (fflush(output) != 0 ||
+                            !save_gordon_checkpoint(checkpoint, &ms->m1, table, bytes))) {
+                ERROR("Cannot publish Gordon checkpoint %zu/%zu for R(%zu): %s\n", iter + 1,
+                      iterations, j, strerror(errno));
+                result = 1;
+            }
+            if (!result) {
+                PRINT0("  Checkpoint %zu/%zu saved\n", iter + 1, iterations);
+                if (ms->m1.jini_histogram_filename &&
+                    strcmp(ms->m1.jini_histogram_filename, "stdout") == 0)
+                    result |= write_angular_momentum_histogram(&ms->m1, "initial",
+                                                               ms->m1.jini_histogram, stdout);
+                if (ms->m1.jfin_histogram_filename &&
+                    strcmp(ms->m1.jfin_histogram_filename, "stdout") == 0)
+                    result |= write_angular_momentum_histogram(&ms->m1, "final",
+                                                               ms->m1.jfin_histogram, stdout);
+            }
+        }
+        MPI_Bcast(&result, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        report_iteration_time(iteration_start, run_start);
+        if (result) break;
+    }
+
+    if (output && fclose(output) != 0) result = 1;
+    free(table);
+    checkpoint_free(checkpoint);
+    MPI_Bcast(&result, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if (!result) PRINT0("\nLinewidth table written to %s\n", linewidth_path);
+    return result;
+}
+
+/**
+ * @brief Prepare and report a flux-based run, then run the selected observable.
+ *
+ * Spectrum retains the native pair solver with its optional step projection.
+ * Gordon initializes its solver at the first sampled phase point and uses a time limit.
+ * The observable supplies the sampling, propagation policy, and estimator.
+ * @param temperature Temperature of the sampled ensemble in kelvin.
+ * @param directory Project directory for Gordon checkpoints.
+ * @param linewidth_path Resolved path for the Gordon two-column table.
+ * @param spectrum Optional in-memory spectrum on each rank, owned by the caller.
+ */
+int run_flux(MoleculeSystem *ms, CalcParams *params, double temperature, FluxObservable observable,
+             const char *directory, const char *linewidth_path, SFnc *spectrum) {
+    INIT_WRANK;
+    INIT_WSIZE;
+    const bool gordon = observable == FLUX_OBSERVABLE_GORDON_LINEWIDTHS;
+    if (!gordon && observable != FLUX_OBSERVABLE_SPECTRUM)
+        hawaii_fatal("Unsupported FLUX observable");
+    if (!gordon && _wsize < 2)
+        hawaii_fatal("FLUX SPECTRUM requires a receiver and at least one MPI worker");
+    const char *output_path = gordon ? linewidth_path : params->sf_filename;
+    if (_wrank == 0 && (!output_path || !check_pair_output_paths(ms, output_path, NULL, !gordon)))
+        hawaii_fatal("Invalid FLUX output paths");
+    if (!gordon)
+        validate_poisson_waits(params, &params->average_time_between_collisions, 1,
+                               "AVERAGE_TIME_BETWEEN_COLLISIONS");
+
+    Trajectory trajectory = gordon ? init_trajectory_state(ms, params->cvode_tolerance)
+                                   : init_trajectory(ms, params->cvode_tolerance);
+    trajectory.check_energy_conservation = false;
+    if (gordon) trajectory.stop_time = (params->MaxTrajectoryLength - 1) * params->sampling_time;
+
+    PRINT0("\nFlux-based calculation\n");
+    PRINT0("  CALCULATION_TYPE = FLUX\n");
+    PRINT0("  OBSERVABLE = %s\n", gordon ? "GORDON_LINEWIDTHS" : "SPECTRUM");
+    PRINT0("  TEMPERATURE = %.12g K\n", temperature);
+    PRINT0("  PAIR_REDUCED_MASS = %.12g a.u.\n", ms->mu);
+    PRINT0("  Monomers = %s, %s\n", display_monomer_type(ms->m1.t), display_monomer_type(ms->m2.t));
+    PRINT0("  MPI ranks = %d\n", _wsize);
+    PRINT0("  TOTAL_TRAJECTORIES = %zu (%s)\n", params->total_trajectories,
+           gordon ? "contributions per line across all ranks"
+                  : "contributions across all iterations and ranks");
+    PRINT0("  R0 = %.12g bohr\n", params->R0);
+    PRINT0("  MAXTRAJECTORYLENGTH = %zu\n", params->MaxTrajectoryLength);
+    PRINT0("  SAMPLING_TIME = %.12g a.u.\n", params->sampling_time);
+    PRINT0("  CVODE BDF: relative tolerance = %.3e, absolute tolerance = %.3e, "
+           "internal steps per call = %zu\n",
+           trajectory.reltol, trajectory.reltol, trajectory.mxsteps);
+
+    flux_init_angular_histograms(ms, !gordon);
+    int result = 0;
+    if (gordon) {
+        PRINT0("\nLinewidth output: %s\n", output_path);
+        result = run_gordon_linewidths(&trajectory, params, temperature, directory, linewidth_path);
+    } else {
+        SFnc result_spectrum = run_flux_spectrum(&trajectory, params, temperature);
+        if (spectrum)
+            *spectrum = result_spectrum;
+        else
+            free_sfnc(result_spectrum);
+    }
+
+    free_trajectory(&trajectory);
+    if (flux_close_angular_histograms(ms)) result = 1;
+    return result;
+}
+
+/** @brief Run the shared FLUX spectrum path and return its in-memory result to callers. */
+SFnc calculate_flux_spectral_function_and_save(MoleculeSystem *ms, CalcParams *params,
+                                               double temperature) {
+    SFnc spectrum = {0};
+    if (run_flux(ms, params, temperature, FLUX_OBSERVABLE_SPECTRUM, NULL, NULL, &spectrum))
+        hawaii_fatal("Cannot complete FLUX spectrum output");
+    return spectrum;
+}
+
 // ========================================================================================
-// Transition frequency sampling for PR/MU representation
+// Transition frequency sampling for the flux-based spectrum
 // ========================================================================================
 
 // Alias method tables for fast O(1) sampling of J quantum number
@@ -5040,16 +5804,16 @@ static double tfs_sample_J_ptheta_pphi_theta_phi(Monomer *rotor) {
     assert(_tfs_table_generated);
 
     // Preserve the TFS draw order for seeded runs.
-    const double azimuth_draw = mt_drand();
-    const double tangent_draw = mt_drand();
-    const double polar_draw = mt_drand();
+    rotor->qp[IPHI] = 2. * M_PI * mt_drand();
+    const double angle = 2.0 * M_PI * mt_drand();
+    rotor->qp[ITHETA] = acos(2. * mt_drand() - 1.);
 
     const int index = tfs_sample_unbiased(_tfs_kappamax - 1);
     const double choice = mt_drand();
     const int carrier_index = choice < _tfs_Utable[index] ? index : _tfs_Ktable[index];
     const double j = (double)(carrier_index + 1);
 
-    sample_rotor_at_fixed_j(rotor, j, azimuth_draw, polar_draw, tangent_draw);
+    linear_rotor_set_tangent_momentum(rotor, j, angle);
     return j;
 }
 
@@ -5079,9 +5843,10 @@ static int tfs_estimate_Jmax(double Temperature, double B_inv_cm, double kB_inv_
     return kappa;
 }
 
-
-SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_save(MoleculeSystem *ms, CalcParams *params, double Temperature)
-{
+/** @brief Run transition-frequency sampling and save the FLUX spectrum or the legacy NMZ
+ * correlation. */
+SFnc calculate_flux_tfs_spectral_function_and_save(MoleculeSystem *ms, CalcParams *params,
+                                                   double Temperature) {
     const bool nmz = params->calculation_type == CALCULATION_NMZ_FLUX;
     NmzCorrelation *connected = NULL;
     NmzHistory history = {0};
@@ -5091,13 +5856,15 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
 
     // Validate system: must be LINEAR_MOLECULE_REQ_INTEGER + ATOM
     if (ms->m1.t != LINEAR_MOLECULE_REQ_INTEGER) {
-        PRINT0("ERROR: PR_MU_TRANSITION_FREQUENCY_SAMPLING requires 1st monomer to be LINEAR_MOLECULE_REQ_INTEGER, got %s\n",
+        PRINT0("ERROR: FLUX_TRANSITION_FREQUENCY_SAMPLING requires 1st monomer to be "
+               "LINEAR_MOLECULE_REQ_INTEGER, got %s\n",
                display_monomer_type(ms->m1.t));
         exit(1);
     }
     if (ms->m2.t != ATOM) {
-        PRINT0("ERROR: PR_MU_TRANSITION_FREQUENCY_SAMPLING requires 2nd monomer to be ATOM, got %s\n",
-               display_monomer_type(ms->m2.t));
+        PRINT0(
+            "ERROR: FLUX_TRANSITION_FREQUENCY_SAMPLING requires 2nd monomer to be ATOM, got %s\n",
+            display_monomer_type(ms->m2.t));
         exit(1);
     }
 
@@ -5109,6 +5876,12 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
     assert(params->R0 > 0);
     assert(nmz || params->ApproximateFrequencyMax > 0);
     assert(nmz ? params->cf_filename != NULL : params->sf_filename != NULL);
+    if (!nmz && params->average_time_between_collisions_per_j)
+        validate_poisson_waits(params, params->average_time_between_collisions_per_j,
+                               params->num_average_time_between_collisions_per_j,
+                               "AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J");
+    if (!nmz && _wrank == 0 && !check_pair_output_paths(ms, params->sf_filename, NULL, true))
+        hawaii_fatal("Invalid transition-frequency calculation output paths");
 
     Arena a = {0};
 
@@ -5118,7 +5891,7 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
 
     FILE *fp = NULL;
     if (!nmz && _wrank == 0) {
-        fp = fopen(params->sf_filename, "w");
+        fp = file_open_output(params->sf_filename, "w");
         if (fp == NULL) {
             PRINT0("ERROR: Could not open '%s' for writing! Exiting...\n", params->sf_filename);
             exit(1);
@@ -5154,34 +5927,53 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
     tfs_generate_J_table(Jmax, Temperature, B_inv_cm, kB_inv_cm);
 
     if (!nmz) {
-    PRINT0("\n\n");
-    PRINT0("------------------------------------------------------------------------\n");
-    PRINT0("Calculating spectral function using pr/mu representation\n");
-    PRINT0("with TRANSITION FREQUENCY SAMPLING at T = %.2f K\n", Temperature);
+        PRINT0("\n\n");
+        PRINT0("------------------------------------------------------------------------\n");
+        PRINT0("Calculating spectral function using the flux-based method\n");
+        PRINT0("with TRANSITION FREQUENCY SAMPLING at T = %.2f K\n", Temperature);
 
-    _print0_margin = 4;
-    PRINT0("trajectories to be calculated (total_trajectories):                       %zu\n",  params->total_trajectories);
-    PRINT0("# of iterations that the calculation is divided into (niterations):       %zu\n",  params->niterations);
-    PRINT0("maximum length of trajectory (MaxTrajectoryLength):                       %zu samples\n",  params->MaxTrajectoryLength);
-    PRINT0("sampling time of dipole on trajectory (sampling_time):                    %.2f a.t.u.\n", params->sampling_time);
-    PRINT0("initial intermolecular distance (R0):                                     %.2f a.u.\n", params->R0);
-    PRINT0("CVode tolerance:                                                          %.3e\n", params->cvode_tolerance);
-    PRINT0("approximate maximum frequency:                                            %.3e cm-1\n", params->ApproximateFrequencyMax);
-    PRINT0("\n");
-    PRINT0("Rotational constant B:                                                    %.5f cm-1\n", B_inv_cm);
-    PRINT0("Jmax for sampling:                                                        %d\n", Jmax);
-    PRINT0("Applying requantization to nearest integer for the 1st monomer (%s)\n", display_monomer_type(ms->m1.t));
-    PRINT0("limiting value of torque (torque_limit):                                  %.3e a.u.\n", ms->m1.torque_limit);
-    PRINT0("torque cache length to turn on/off the requantization (torque_cache_len): %zu samples\n", ms->m1.torque_cache_len);
+        _print0_margin = 4;
+        PRINT0("trajectories to be calculated (total_trajectories):                       %zu\n",
+               params->total_trajectories);
+        PRINT0("# of iterations that the calculation is divided into (niterations):       %zu\n",
+               params->niterations);
+        PRINT0("maximum length of trajectory (MaxTrajectoryLength):                       %zu "
+               "samples\n",
+               params->MaxTrajectoryLength);
+        PRINT0("sampling time of dipole on trajectory (sampling_time):                    %.2f "
+               "a.t.u.\n",
+               params->sampling_time);
+        PRINT0(
+            "initial intermolecular distance (R0):                                     %.2f a.u.\n",
+            params->R0);
+        PRINT0("CVode tolerance:                                                          %.3e\n",
+               params->cvode_tolerance);
+        PRINT0(
+            "approximate maximum frequency:                                            %.3e cm-1\n",
+            params->ApproximateFrequencyMax);
+        PRINT0("\n");
+        PRINT0(
+            "Rotational constant B:                                                    %.5f cm-1\n",
+            B_inv_cm);
+        PRINT0("Jmax for sampling:                                                        %d\n",
+               Jmax);
+        PRINT0("Applying requantization to nearest integer for the 1st monomer (%s)\n",
+               display_monomer_type(ms->m1.t));
+        PRINT0(
+            "limiting value of torque (torque_limit):                                  %.3e a.u.\n",
+            ms->m1.torque_limit);
+        PRINT0("torque cache length to turn on/off the requantization (torque_cache_len): %zu "
+               "samples\n",
+               ms->m1.torque_cache_len);
 
-    if (params->weight_per_j != NULL) {
-        PRINT0("Per-J weights: {");
-        for (size_t i = 0; i < params->num_weight_per_j; ++i) {
-            PRINT0("%.5e%s", params->weight_per_j[i], (i < params->num_weight_per_j - 1) ? ", " : "");
+        if (params->weight_per_j != NULL) {
+            PRINT0("Per-J weights: {");
+            for (size_t i = 0; i < params->num_weight_per_j; ++i) {
+                PRINT0("%.5e%s", params->weight_per_j[i],
+                       (i < params->num_weight_per_j - 1) ? ", " : "");
+            }
+            PRINT0("}\n");
         }
-        PRINT0("}\n");
-    }
-
     }
     // These are the 'default' inertia tensor values, corresponding to centrifugal distortion correction equal to zero
     // for J = 0. When inertia tensor values are corrected to account for centrifugal distortion, the rotational constant B
@@ -5204,9 +5996,7 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
     setup_jfin_histogram_for_monomer(&ms->m1);
     setup_jini_histogram_for_monomer(&ms->m2);
     setup_jfin_histogram_for_monomer(&ms->m2);
-
     }
-    gsl_rng *gsl_rng_state = NULL;
     gsl_histogram *R_histogram = NULL;
 
     bool use_poisson_cutoff = (params->average_time_between_collisions_per_j != NULL)
@@ -5222,10 +6012,6 @@ SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_sa
             PRINT0("average time between collisions (in Poisson distribution): %.3e a.t.u. = %.3e ns\n",
                    params->average_time_between_collisions, params->average_time_between_collisions*ATU*1e9);
         }
-
-        gsl_rng_env_setup();
-        gsl_rng_state = gsl_rng_alloc(gsl_rng_mt19937);
-        gsl_rng_set(gsl_rng_state, ms->seed);
 
         PRINT0("Initializing histogram to store maximum intermolecular distances (R) within the range [%.3e...%.3e] using %d bins\n",
                params->R0, R_HISTOGRAM_MAX, R_HISTOGRAM_BINS);
@@ -5364,13 +6150,12 @@ if (nmz || _wrank > 0) {
             if(nmz) {
                 connected->counts[iter*6]++;
                 history.count=0;
-                ms->m1.apply_requantization=true;
+                ms->m1.apply_requantization = true;
             }
-            // Sample intermolecular coordinates (same as PR_MU)
+            // Sample intermolecular coordinates (same as FLUX)
             q_generator(ms, params);
             ms->intermolecular_qp[IR] = params->R0;
 
-            // Sample intermolecular momenta (same as PR_MU)
             p_generator(ms, Temperature);
 
             if (ms->intermolecular_qp[IPR] > 0.0) {
@@ -5386,7 +6171,7 @@ if (nmz || _wrank > 0) {
 
             const double J_sampled = tfs_sample_J_ptheta_pphi_theta_phi(&ms->m1);
 
-            double pr_mu = -ms->intermolecular_qp[IPR] / ms->mu;
+            double incoming_radial_speed = -ms->intermolecular_qp[IPR] / ms->mu;
 
             Array qp0 = arena_create_array(&a, ms->QP_SIZE);
             get_qp_from_ms(ms, &qp0);
@@ -5403,9 +6188,10 @@ if (nmz || _wrank > 0) {
 
             double poisson_tmax = -1.0;
             if (params->average_time_between_collisions_per_j != NULL) {
-                int kappa = (int) round(J_sampled);  // kappa = 1, 2, ..., Jmax
-                double avg_time = params->average_time_between_collisions_per_j[kappa - 1];
-                poisson_tmax = gsl_ran_exponential(gsl_rng_state, avg_time);
+                int kappa = (int)round(J_sampled); // kappa = 1, 2, ..., Jmax
+                const double avg_time = params->average_time_between_collisions_per_j[kappa - 1];
+                // Sample the time to the next Poisson collision for this carrier, in atomic units.
+                poisson_tmax = generate_exponential_wait(avg_time);
             }
 
             double trajectory_weight = 1.0;
@@ -5415,21 +6201,10 @@ if (nmz || _wrank > 0) {
                 trajectory_weight = params->weight_per_j[kappa - 1];
             }
 
-            // No requantization at t=0: J is already an integer by construction
-            // Apply centrifugal distortion adjustment to the inertia tensor at t=0
-            if (ms->m1.DJ > 0) {
+            // TFS has already set the integer angular momentum to J_sampled = J_lower + 1.
+            if (ms->m1.DJ > 0.) {
                 Monomer *m = &ms->m1;
-
-                double jini[3];
-                j_monomer(m, jini);
-                double jini_len = sqrt(jini[0]*jini[0] + jini[1]*jini[1] + jini[2]*jini[2]);
-
-                double Bini_cm = Planck/(8.0*M_PI*M_PI*IIini_m1[0]*AMU*ALU*ALU) / LightSpeed_cm; // cm-1
-                double Beff_cm = Bini_cm - 2*m->DJ*(jini_len + 1)*(jini_len + 1);
-
-                double IIeff = Planck/(8.0*M_PI*M_PI*Beff_cm*LightSpeed*100)/AMU/ALU/ALU;
-                m->II[0] = IIeff;
-                m->II[1] = IIeff;
+                m->II[0] = m->II[1] = rotor_effective_inertia(IIini_m1[0], m->DJ, J_sampled + 1.);
             }
 
             // Save initial angular momentum for histogram (inserted after successful propagation)
@@ -5458,22 +6233,15 @@ if (nmz || _wrank > 0) {
                 }
 
                 // Update inertia tensor when requantization was just enabled and centrifugal distortion is active
-                if (is_requantization_enabled_this_step && (ms->m1.DJ > 0)) {
+                if (is_requantization_enabled_this_step && ms->m1.DJ > 0.) {
                     Monomer *m = &ms->m1;
-
                     double j[3];
                     j_monomer(m, j);
-                    double jlen = sqrt(j[0]*j[0] + j[1]*j[1] + j[2]*j[2]);
-
-                    double Bini_cm = Planck/(8.0*M_PI*M_PI*IIini_m1[0]*AMU*ALU*ALU) / LightSpeed_cm; // cm-1
-                    double Beff_cm = Bini_cm - 2*m->DJ*(jlen + 1)*(jlen + 1);
-
-                    double IIeff = Planck/(8.0*M_PI*M_PI*Beff_cm*LightSpeed*100)/AMU/ALU/ALU;
-                    m->II[0] = IIeff;
-                    m->II[1] = IIeff;
+                    const double jlen = sqrt(j[0] * j[0] + j[1] * j[1] + j[2] * j[2]);
+                    m->II[0] = m->II[1] = rotor_effective_inertia(IIini_m1[0], m->DJ, jlen + 1.);
                 }
 
-                // Dynamic requantization switching based on torque (same as PR_MU)
+                // Dynamic requantization switching based on torque (same as FLUX)
                 {
                     double torq = torque_monomer(&ms->m1);
                     ms->m1.torque_cache[step_counter % ms->m1.torque_cache_len] = torq;
@@ -5548,8 +6316,17 @@ if (nmz || _wrank > 0) {
                     if(Beff>0)ms->m1.II[0]=ms->m1.II[1]=IIini_m1[0]*B_inv_cm/Beff;
                     double d[3];extract_q_and_write_into_ms(ms);(*dipole_1)(ms->intermediate_q,d);
                     history.count--;
-                    if(!nmz_history_add(&history,t,d,L,ms->m1.II[0],1)) {nmz_failure="invalid_final_observable";connected->counts[iter*6+2]++;goto nmz_next;}
-                    if(!nmz_accumulate(connected,iter,&history,2*M_PI*params->R0*params->R0*pr_mu,params->nmz_triangular)) {nmz_failure="asymptote_or_quadrature";connected->counts[iter*6+3]++;}
+                    if (!nmz_history_add(&history, t, d, L, ms->m1.II[0], 1)) {
+                        nmz_failure = "invalid_final_observable";
+                        connected->counts[iter * 6 + 2]++;
+                        goto nmz_next;
+                    }
+                    if (!nmz_accumulate(connected, iter, &history,
+                                        2 * M_PI * params->R0 * params->R0 * incoming_radial_speed,
+                                        params->nmz_triangular)) {
+                        nmz_failure = "asymptote_or_quadrature";
+                        connected->counts[iter * 6 + 3]++;
+                    }
                 }
                 goto nmz_next;
             }
@@ -5628,9 +6405,9 @@ if (nmz || _wrank > 0) {
             transform_channel_power(dipy, params->MaxTrajectoryLength, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
             transform_channel_power(dipz, params->MaxTrajectoryLength, params->sampling_time, ENVELOPE_WINDOW_KAISER, NULL);
 
-
             for (size_t i = 0; i < frequency_array_length; ++i) {
-                sf_iter.data[i] += SF_COEFF * pr_mu * (dipx[i] + dipy[i] + dipz[i]) * trajectory_weight;
+                sf_iter.data[i] += SF_COEFF * incoming_radial_speed *
+                                   (dipx[i] + dipy[i] + dipz[i]) * trajectory_weight;
             }
 
             memset(dipx, 0, params->MaxTrajectoryLength * sizeof(double));
@@ -5834,7 +6611,6 @@ nmz_next:
 
     sb_free(&sb_datetime);
 
-    if (gsl_rng_state != NULL) gsl_rng_free(gsl_rng_state);
     if (R_histogram != NULL) gsl_histogram_free(R_histogram);
 
     free(dipx);
@@ -5930,16 +6706,15 @@ size_t* arena_linspace_size_t(Arena *a, size_t start, size_t end, size_t n) {
     return v;
 }
 
-bool write_spectrum(const char *filename, Spectrum sp)
-{
-    FILE *fp = fopen(filename, "w");
-    
+bool write_spectrum(const char *filename, Spectrum sp) {
+    FILE *fp = file_open_output(filename, "w");
+    if (!fp) return false;
+
     _print0_suppress_info = true;
-    int result = write_spectrum_ext(fp, sp); 
+    int result = write_spectrum_ext(fp, sp);
     _print0_suppress_info = false;
 
-    fclose(fp);
-    if (result < 0) return false;
+    if (fclose(fp) != 0 || result < 0) return false;
 
     INFO("Wrote %d characters to '%s'\n", result, filename);
 
@@ -6007,24 +6782,24 @@ int write_spectrum_ext(FILE *fp, Spectrum sp)
     return nchars;
 }
 
-bool write_correlation_function(const char *filename, CFnc cf) 
-{
-    FILE *fp = fopen(filename, "w");
+bool write_correlation_function(const char *filename, CFnc cf) {
+    FILE *fp = file_open_output(filename, "w");
+    if (!fp) return false;
 
     _print0_suppress_info = true;
-    int result = write_correlation_function_ext(fp, cf); 
+    int result = write_correlation_function_ext(fp, cf);
     _print0_suppress_info = false;
-    
-    fclose(fp);
-    if (result < 0) return false;
-    
+
+    if (fclose(fp) != 0 || result < 0) return false;
+
     INFO("Wrote %d characters to '%s'\n", result, filename);
 
-    return true; 
+    return true;
 }
 
-int write_correlation_function_ext(FILE *fp, CFnc cf)
-{
+/** @brief Write the shared CF table, retaining the full sampling grid for rotor-bath spectra. */
+static int write_correlation_table(FILE *fp, CFnc cf, const CalcParams *rotor_bath,
+                                   double distortion) {
     // truncate the file to a length of 0, effectively clearing its contents
     int fd = fileno(fp); 
     if (ftruncate(fd, 0) < 0) {
@@ -6049,9 +6824,14 @@ int write_correlation_function_ext(FILE *fp, CFnc cf)
 
     nchars += fprintf(fp, "# TEMPERATURE: %.2f\n", cf.Temperature);
     // fprintf(fp, "# PAIR STATE: %s\n", pair_state_name(params->ps));
-    nchars += fprintf(fp, "# AVERAGE OVER %.2f TRAJECTORIES\n", cf.ntraj); 
+    nchars += fprintf(fp, "# AVERAGE OVER %.2f TRAJECTORIES\n", cf.ntraj);
     nchars += fprintf(fp, "# MAXIMUM TRAJECTORY LENGTH: %zu\n", cf.len);
-    
+    if (rotor_bath) {
+        nchars +=
+            fprintf(fp, "# ROTOR_BATH_GRID %.17g %.17g %.17g %.17g\n", rotor_bath->sampling_time,
+                    rotor_bath->rotor_bath_rigid_inertia, distortion, cf.Temperature);
+    }
+
     if (!cf.normalized) {
         if (cf.ntraj <= 0) {
             printf("ERROR: cannot normalize correlation function: trajectories count is %.2f\n",
@@ -6059,15 +6839,17 @@ int write_correlation_function_ext(FILE *fp, CFnc cf)
             exit(1);
         }
     }
-    
+
     for (size_t i = 0; i < cf.len; ++i) {
-        if (cf.normalized) {
+        if (rotor_bath) {
+            nchars += fprintf(fp, "%.17g %.10e\n", i * rotor_bath->sampling_time, cf.data[i]);
+        } else if (cf.normalized) {
             nchars += fprintf(fp, "%.2f %.10e\n", cf.t[i], cf.data[i]);
         } else {
             nchars += fprintf(fp, "%.2f %.10e\n", cf.t[i], cf.data[i] / cf.ntraj);
         }
     }
-   
+
     // apparently 'fflush' flushes the user-space buffer to the kernel's buffer
     // and kernel may delay the committing its buffer to the filesystem for some reason 
     if (fflush(fp) != 0) {
@@ -6087,20 +6869,30 @@ int write_correlation_function_ext(FILE *fp, CFnc cf)
     return nchars;
 }
 
-bool write_spectral_function(const char *filename, SFnc sf) 
-{
-    FILE *fp = fopen(filename, "w");
-    
+/** @brief Write a standard correlation table to a caller-owned stream and leave it open. */
+int write_correlation_function_ext(FILE *fp, CFnc cf) {
+    return write_correlation_table(fp, cf, NULL, 0.);
+}
+
+int write_rotor_bath_correlation_ext(FILE *fp, CFnc cf, const CalcParams *params,
+                                     double distortion) {
+    assert(cf.normalized);
+    return write_correlation_table(fp, cf, params, distortion);
+}
+
+bool write_spectral_function(const char *filename, SFnc sf) {
+    FILE *fp = file_open_output(filename, "w");
+    if (!fp) return false;
+
     _print0_suppress_info = true;
     int result = write_spectral_function_ext(fp, sf);
     _print0_suppress_info = false;
-   
-    fclose(fp);
-    if (result < 0) return false; 
-    
+
+    if (fclose(fp) != 0 || result < 0) return false;
+
     INFO("Wrote %d characters to '%s'\n", result, filename);
 
-    return true; 
+    return true;
 }
 
 int write_spectral_function_ext(FILE *fp, SFnc sf) 
@@ -6159,16 +6951,18 @@ int write_spectral_function_ext(FILE *fp, SFnc sf)
     return nchars;
 }
 
-int write_histogram_ext(FILE *fp, gsl_histogram *h, int count)
-{
-    assert(count > 0);
+/** @brief Write normalized histogram bins and the contributing count to a caller-owned stream. */
+int write_histogram_ext(FILE *fp, gsl_histogram *h, double count) {
+    assert(isfinite(count) && count >= 0.);
+    const double normalization = count > 0. ? count : 1.;
     int fd = fileno(fp);
 
     size_t nchars = 0;
 
     if (fd == 1) {
         for (size_t i = 0; i < h->n; ++i) {
-            nchars += fprintf(stdout, "  %.3e %.5e\n", h->range[i], gsl_histogram_get(h, i)/count);
+            nchars += fprintf(stdout, "  %.3e %.5e\n", h->range[i],
+                              gsl_histogram_get(h, i) / normalization);
         }
         nchars += fprintf(stdout, "=======================================\n");
         nchars += fprintf(stdout, "\n\n");
@@ -6188,22 +6982,23 @@ int write_histogram_ext(FILE *fp, gsl_histogram *h, int count)
         time(&rawtime);
         timeinfo = localtime(&rawtime);
 
-        nchars += fprintf(fp, "# Saved on %04d-%02d-%02d %02d:%02d:%02d\n", 
+        nchars += fprintf(fp, "# Saved on %04d-%02d-%02d %02d:%02d:%02d\n",
                           timeinfo->tm_year + 1900, timeinfo->tm_mon + 1, timeinfo->tm_mday,
                           timeinfo->tm_hour, timeinfo->tm_min, timeinfo->tm_sec);
-        nchars += fprintf(fp, "# count = %d\n", count);
+        nchars += fprintf(fp, "# count = %.0f\n", count);
 
         for (size_t i = 0; i < h->n; ++i) {
-            nchars += fprintf(fp, "  %.3e %.5e\n", h->range[i], gsl_histogram_get(h, i)/count);
+            nchars +=
+                fprintf(fp, "  %.3e %.5e\n", h->range[i], gsl_histogram_get(h, i) / normalization);
         }
 
         // apparently 'fflush' flushes the user-space buffer to the kernel's buffer
-        // and kernel may delay the committing its buffer to the filesystem for some reason 
-        if (fflush(fp) != 0) {
+        // and kernel may delay the committing its buffer to the filesystem for some reason
+        if (fflush(fp) != 0 || ferror(fp)) {
             ERROR("could not flush the buffer to stream: %s\n", strerror(errno));
             return -1;
         }
-   
+
         // so to force the kernel to commit the buffered data to the filesystem we have to 
         // use 'syncfs' or 'sync' 
         if (syncfs(fd) < 0) {
@@ -6215,9 +7010,8 @@ int write_histogram_ext(FILE *fp, gsl_histogram *h, int count)
         return nchars;
     }
 
-    return 0;
+    return ferror(fp) ? -1 : 0;
 }
- 
 
 void sb_reserve(String_Builder *sb, size_t n)
 /*
@@ -6400,12 +7194,13 @@ bool read_correlation_function(const char *filename, String_Builder *sb, CFnc *c
         sb_should_be_freed = true;
     }
 
-    char* line = NULL;
-    size_t n;
+    char *line = NULL;
+    size_t n = 0;
+    ssize_t bytes;
 
     size_t header_lines = 0;
 
-    while (getline(&line, &n, fp) > 0) {
+    while ((bytes = getline(&line, &n, fp)) > 0) {
         n = strlen(line);
 
         if (line[0] != '#') break;
@@ -6419,13 +7214,15 @@ bool read_correlation_function(const char *filename, String_Builder *sb, CFnc *c
     }
 
     sb_append_null(sb);
-  
-    INFO("Reading correlation function from %s\n", filename); 
+
+    INFO("Reading correlation function from %s\n", filename);
     INFO("# of lines in header: %zu\n", header_lines);
-    
-    // rewind the file pointer by one line because we read forward while reading header 
-    long pos = ftell(fp);
-    fseek(fp, pos - strlen(line), SEEK_SET);
+
+    // rewind the file pointer by one line because we read forward while reading header
+    if (bytes <= 0 || fseek(fp, -(long)bytes, SEEK_CUR) != 0) {
+        ERROR("No correlation data in '%s'\n", filename);
+        return_defer(false);
+    }
 
     size_t INIT_CAPACITY = 4096;
 
@@ -6472,6 +7269,7 @@ bool read_correlation_function(const char *filename, String_Builder *sb, CFnc *c
     INFO("length of data arrays: %zu\n", cf->len);
 
 defer:
+    free(line);
     if (fp) fclose(fp);
     if (sb_should_be_freed) {
         sb_free(sb);
@@ -6922,7 +7720,7 @@ bool writetxt(const char *filename, double *x, double *y, size_t len, const char
 {
     bool result = true;
 
-    FILE *fp = fopen(filename, "wb");
+    FILE *fp = file_open_output(filename, "wb");
     if (fp == NULL) {
         PRINT0("ERROR: could not open the file '%s': %s\n", filename, strerror(errno));
         return_defer(false); 
@@ -6930,25 +7728,29 @@ bool writetxt(const char *filename, double *x, double *y, size_t len, const char
 
     size_t nchars = 0;
     if (header != NULL) {
-        nchars += fwrite(header, strlen(header), 1, fp);
+        const size_t length = strlen(header);
+        if (fwrite(header, 1, length, fp) != length) return_defer(false);
+        nchars += length;
     }
 
     for (size_t i = 0; i < len; ++i) {
-        nchars += fprintf(fp, "%.3f %.10e\n", x[i], y[i]);
+        const int written = fprintf(fp, "%.3f %.10e\n", x[i], y[i]);
+        if (written < 0) return_defer(false);
+        nchars += (size_t)written;
     }
-    
-    fflush(fp);
-    
+
+    if (fflush(fp) != 0) return_defer(false);
+
     int fd = fileno(fp); 
     if (syncfs(fd) < 0) {
         PRINT0("ERROR: could not commit filesystem cache to disk\n");
         return_defer(false); 
     }
 
-    INFO("wrote %zu characters to '%s'\n", nchars, filename); 
+    INFO("wrote %zu characters to '%s'\n", nchars, filename);
 
 defer:
-    if (fp) fclose(fp);
+    if (fp && fclose(fp) != 0) result = false;
     return result;
 }
 
@@ -7080,6 +7882,23 @@ gsl_histogram* gsl_histogram_extend_right(gsl_histogram* h, size_t add_bins)
     gsl_histogram_free(h);
 
     return new_h;
+}
+
+/** @brief Include a finite angular momentum magnitude in the running counts, in hbar. */
+void flux_record_angular_momentum(gsl_histogram **histogram, double magnitude) {
+    if (!*histogram || !isfinite(magnitude)) return;
+
+    const gsl_histogram *current = *histogram;
+    const double maximum = current->range[current->n];
+    if (magnitude >= maximum) {
+        const double width = current->range[1] - current->range[0];
+        const double additional = floor((magnitude - maximum) / width) + 5.;
+        if (!(additional <= (double)INT_MAX - current->n))
+            hawaii_fatal("Angular momentum histogram exceeds the MPI count limit");
+        *histogram = gsl_histogram_extend_right(*histogram, (size_t)additional);
+    }
+    if (gsl_histogram_increment(*histogram, magnitude) != GSL_SUCCESS)
+        hawaii_fatal("Cannot count angular momentum %.12g in histogram", magnitude);
 }
 
 void free_cfnc(CFnc cf) {

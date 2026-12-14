@@ -61,7 +61,8 @@ must use C linkage. The driver initializes each distinct loaded library once
 per MPI rank before evaluation, with `log = true` only on rank zero. The two
 dipole slots share initialization and cleanup when their paths resolve to the
 same library, including symlinks; an omitted second slot uses the first.
-Both PR/MU variants require the slots to refer to one library.
+The Cartesian flux-based spectrum and `FLUX_TRANSITION_FREQUENCY_SAMPLING`
+require the slots to refer to one library.
 
 On normal completion, and after a recoverable post-processing failure, the
 driver calls each available cleanup hook once and releases its library
@@ -69,14 +70,31 @@ reference before finalizing MPI. Cleanup also runs for libraries with no
 initializer. The `-check` option resolves symbols and closes libraries without
 calling their hooks or evaluating a dipole.
 
-## Translational envelopes
+## Flux-based observables
 
-The engine selects the PR/MU observable at runtime. By default it Fourier
-transforms the Cartesian dipole from `SO_DIPOLE`. To integrate a translational
-envelope, add these fields to `&INPUT`:
+In `&INPUT`, set `CALCULATION_TYPE = FLUX` and optionally set `OBSERVABLE`.
+`SPECTRUM` is the default and retains the existing spectral input and output
+settings. `GORDON_LINEWIDTHS` computes impact half-widths for isolated
+rotational lines. See the [Gordon calculation guide](docs/gordon.md).
+`OBSERVABLE` applies only to `FLUX`.
+
+For existing inputs, replace `PR_MU` with `FLUX` and
+`PR_MU_TRANSITION_FREQUENCY_SAMPLING` with `FLUX_TRANSITION_FREQUENCY_SAMPLING`
+in `CALCULATION_TYPE`.
+
+For `SPECTRUM`, `TOTAL_TRAJECTORIES` counts the contributions included in the
+spectral estimator across all iterations and MPI ranks. The sampler retries
+rejected proposals to reach that total. For `GORDON_LINEWIDTHS`, the requested
+count applies to each line `R(J)` across all MPI ranks.
+
+### Translational envelopes
+
+By default the spectrum Fourier transforms the Cartesian dipole from
+`SO_DIPOLE`. To integrate a translational envelope, use these `&INPUT` settings.
 
 ```ini
-CALCULATION_TYPE = PR_MU
+CALCULATION_TYPE = FLUX
+OBSERVABLE = SPECTRUM
 TRANSLATIONAL_ENVELOPE = TRUE
 ENVELOPE_CHANNELS = 5
 SO_ENVELOPE = "/absolute/path/to/model_envelope.so"
@@ -90,7 +108,7 @@ returns zero after filling every channel. It must reject an unsupported count
 before writing. Coordinates have the same layout as the PES callback. Channel
 values use atomic dipole units; normalization and angular factors belong to the
 model. The engine dynamically allocates the channels and sums their Fourier
-powers with the usual trajectory weights and PR/MU prefactor.
+powers with the usual trajectory weights and flux-based prefactor.
 
 The library may also export `void envelope_init(bool log)` and
 `void envelope_free(void)`. Both hooks are optional. For a calculation, the

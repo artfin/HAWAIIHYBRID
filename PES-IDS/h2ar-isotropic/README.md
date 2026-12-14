@@ -23,7 +23,7 @@ The targets are:
 | Build libraries | Contents |
 | --- | --- |
 | `h2ar-isotropic-correlation` | Correlation adapters |
-| `h2ar-isotropic-prmu` | Cartesian dipoles and translational envelopes |
+| `h2ar-isotropic-flux` | Cartesian dipoles and translational envelopes |
 | `h2ar-isotropic` | Both sets |
 
 External campaigns may copy these outputs beside their input files. Tests run
@@ -54,7 +54,7 @@ the complete real tensor. The component libraries require these channel counts:
 For example, the generic driver selects the 23 envelope through its input:
 
 ```ini
-CALCULATION_TYPE = PR_MU
+CALCULATION_TYPE = FLUX
 TRANSLATIONAL_ENVELOPE = true
 SO_POTENTIAL = "envelope_pes.so"
 IDENTICAL_MONOMERS = false

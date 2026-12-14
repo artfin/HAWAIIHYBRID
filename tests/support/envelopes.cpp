@@ -78,8 +78,8 @@ void lifecycle(const fs::path &root, const fs::path &work, const Rows &reference
     require(!fs::exists(spectrum) || data(spectrum).rows.empty(), "Loader failure wrote a spectrum");
 
     // Check mode must resolve the required callback, not merely dlopen a file.
-    status = process({(root / "driver.exe").string(), "-check", (bad / "input.conf").string()},
-                     bad, bad / "check.log", 20);
+    status = process(mpi_command(root, 1, {"-check", (bad / "input.conf").string()}), bad,
+                     bad / "check.log", 20);
     require(status != 0 && read(bad / "check.log").find("envelope_lab") != std::string::npos,
             "Library check accepted a missing envelope callback");
     printf("PASS envelope/worker-loader-failure\n");
@@ -128,6 +128,38 @@ void diagnostics(const std::string &log, const Case &test) {
     require(test.diagnostics ? (seen[0] == 1 && seen[1] == 1 && count == 2) : count == 0,
             "Missing, duplicate, or unexpected diagnostics");
 }
+
+/** @brief Verify spectrum counts across non-divisible worker and iteration budgets. */
+void trajectory_budget(const fs::path &root, const fs::path &work) {
+    const std::string old_budget = "NITERATIONS = 1\nTOTAL_TRAJECTORIES = 8";
+    const std::string new_budget = "NITERATIONS = 3\nTOTAL_TRAJECTORIES = 5";
+    setenv("HAWAII_SEED", "0", 1);
+    Rows implicit_spectrum;
+    for (bool explicit_spectrum : {false, true}) {
+        auto dir = work / (explicit_spectrum ? "spectrum-explicit" : "spectrum-default");
+        configuration(root, dir, "cartesian-default");
+        auto input_path = dir / "input.conf";
+        auto config = read(input_path);
+        auto start = config.find(old_budget);
+        require(start != std::string::npos, "Missing spectrum fixture budget");
+        config.replace(start, old_budget.size(), new_budget);
+        if (explicit_spectrum) config.insert(config.find('\n') + 1, "OBSERVABLE = SPECTRUM\n");
+        write(input_path, config);
+
+        // With rank zero receiving, two workers share three iterations and five trajectories.
+        require(mpi(root, dir, 3) == 0,
+                "Spectrum trajectory budget failed; see " + (dir / "run.log").string());
+        auto result = data(dir / "output/spectrum.txt");
+        require(result.headers == 1 && result.count == 5, "Wrong non-divisible spectrum count");
+        require(!result.rows.empty(), "Missing non-divisible spectrum");
+        if (!explicit_spectrum) {
+            implicit_spectrum = result.rows;
+        } else {
+            compare(implicit_spectrum, result.rows, 1, "Default and explicit spectrum observable");
+        }
+    }
+    printf("PASS envelope/spectrum-trajectory-budget\n");
+}
 } // namespace
 
 extern "C" int test_envelopes(int, char **) {
@@ -159,7 +191,7 @@ extern "C" int test_envelopes(int, char **) {
             require(!std::regex_search(log, std::regex("CVODE ERROR|Caught CVode error|corrupted")),
                     "Propagation error");
             auto result = data(path);
-            require(result.headers == 1 && result.count == 4, "Wrong accepted count");
+            require(result.headers == 1 && result.count == 8, "Wrong accepted count");
             require(result.rows.size() >= 8 && result.rows.size() <= 257, "Wrong spectral dimensions");
             require(result.rows[0][0] == 0, "Frequency grid does not start at zero");
             double peak = 0;
@@ -177,7 +209,8 @@ extern "C" int test_envelopes(int, char **) {
                     for (auto stage : {"jini", "jfin"}) {
                         auto histogram = data(dir / "output" /
                             (std::string(stage) + ".dat." + std::to_string(monomer)), "# count = ");
-                        require(histogram.headers == 1 && histogram.count == 4 && !histogram.rows.empty(),
+                        require(histogram.headers == 1 && histogram.count == 8 &&
+                                    !histogram.rows.empty(),
                                 "Missing rotor samples");
                         double sum = 0;
                         for (auto row : histogram.rows) {
@@ -209,5 +242,6 @@ extern "C" int test_envelopes(int, char **) {
     require(spectra.at("five-none") != spectra.at("five-none-other-seed"), "Seed did not change spectrum");
     require(spectra.at("three-none") != spectra.at("three-kaiser"), "Window did not change spectrum");
     lifecycle(root, work, spectra.at("three-none"));
+    trajectory_budget(root, work);
     return 0;
 }

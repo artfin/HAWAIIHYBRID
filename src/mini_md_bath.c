@@ -20,15 +20,21 @@ static double observe_mini_md_energy(MiniMdBath *bath) {
 /**
  * @brief Start the requantized mini-MD bath with a free rotor.
  *
- * The first atom entrance initializes the pair solver at the event time.
- * Record the initial free-rotor energy.
+ * Start with an empty bath, clearing the active atoms from the preceding
+ * history if the system was already used. Record the initial free-rotor
+ * energy. The first entrance initializes the new pair solver at its time.
  * @param[in,out] ms Requantized linear rotor and atom with the initial rotor phase point.
  * @param[in] params Rotor-bath settings borrowed for the lifetime of the bath.
  * @param[in] time Initial bath time in atomic units.
  */
 MiniMdBath mini_md_init_bath(MoleculeSystem *ms, const CalcParams *params, double time) {
     assert(ms->m1.t == LINEAR_MOLECULE_REQ_INTEGER);
-    linear_atoms_init(ms, params->rotor_bath_molecule_mass, params->rotor_bath_atom_mass);
+    if (ms->add_kinetic_coupling) {
+        linear_atoms_clear(ms);
+        memset(ms->intermolecular_qp, 0, sizeof(ms->intermolecular_qp));
+    } else {
+        linear_atoms_init(ms, params->rotor_bath_molecule_mass, params->rotor_bath_atom_mass);
+    }
 
     MiniMdBath bath = {.trajectory = init_trajectory_state(ms, params->cvode_tolerance),
                        .params = params,
@@ -47,6 +53,12 @@ void mini_md_free_bath(MiniMdBath *bath) {
     *bath = (MiniMdBath){0};
 }
 
+OrbitalVector mini_md_total_momentum(const MiniMdBath *bath) {
+    const MoleculeSystem *ms = bath->trajectory.ms;
+    const double mass = ms->m1.mass + linear_atoms_count(ms) * ms->m2.mass;
+    return vector3_scale(mass, bath->centre_velocity);
+}
+
 /**
  * @brief Insert an atom and restart the solver from the transformed phase point.
  *
@@ -63,6 +75,11 @@ void mini_md_enter_atom(MiniMdBath *bath, const double orbit[ORBITAL_QP_SIZE]) {
         co->apply_requantization = true;
     }
 
+    const OrbitalVector relative =
+        vector3_scale(1. / ms->mu, orbit_cartesian_momentum(orbit, NULL));
+    const OrbitalVector velocity = linear_atoms_lab_velocity(ms, bath->centre_velocity);
+    const OrbitalVector incoming = vector3_scale(ms->m2.mass, vector3_add(velocity, relative));
+    bath->momentum_transfer = vector3_add(bath->momentum_transfer, incoming);
     add_atom_in_lab(ms, orbit, &bath->centre_velocity);
     bath->energy.entry_change += observe_mini_md_energy(bath);
     bath->energy.segment_drift = 0.;
@@ -105,8 +122,8 @@ static void reference_pair_gradient(double *q, double gradient[2]) {
     gradient[1] = derivatives[ATOM_ORBIT_QP / 2 + 1];
 }
 
-void mini_md_sample_torque(MiniMdBath *bath) {
-    MoleculeSystem *ms = bath->trajectory.ms;
+/** @brief Set the CO gradient to the sum of accepted active-pair gradients. */
+static void evaluate_mini_md_rotor_gradient(MoleculeSystem *ms) {
     double total[2] = {0};
     for (size_t i = 1; i < ms->monomer_count; ++i) {
         double q[(ATOM_ORBIT_QP + LINEAR_ROTOR_QP) / 2];
@@ -117,7 +134,32 @@ void mini_md_sample_torque(MiniMdBath *bath) {
         total[1] += gradient[1];
     }
     memcpy(ms->m1.dVdq, total, sizeof(total));
+}
+
+void mini_md_sample_torque(MiniMdBath *bath) {
+    MoleculeSystem *ms = bath->trajectory.ms;
+    evaluate_mini_md_rotor_gradient(ms);
     check_if_requantization_should_be_applied_to_monomer(&ms->m1, bath->torque_step++);
+}
+
+void mini_md_finish_initial_fill(MiniMdBath *bath) {
+    MoleculeSystem *ms = bath->trajectory.ms;
+    if (!linear_atoms_count(ms)) return;
+
+    Monomer *co = &ms->m1;
+    evaluate_mini_md_rotor_gradient(ms);
+    const double torque = torque_monomer(co);
+    if (!isfinite(torque)) hawaii_fatal("Nonfinite torque in the initial rotor bath");
+    for (size_t i = 0; i < co->torque_cache_len; ++i) {
+        co->torque_cache[i] = torque;
+    }
+    co->apply_requantization = torque <= co->torque_limit;
+    co->req_switch_counter = 0;
+
+    observe_mini_md_energy(bath);
+    bath->energy.initial = bath->energy.current;
+    check_cvode_status(reset_trajectory_from_system(&bath->trajectory, bath->time),
+                       "CVODE at thermal rotor-bath start");
 }
 
 /** @brief Record the Hamiltonian change from one continuous mini-MD step. */
@@ -193,17 +235,18 @@ static bool atom_can_escape(MoleculeSystem *ms, size_t index, double radial_mome
 }
 
 /**
- * @brief Remove outgoing atoms that meet the escape criterion and restart the survivors.
+ * @brief Remove outgoing atoms at or beyond the shared bath boundary and restart the survivors.
  *
- * Account for the exit energy and project the rotor when it becomes free.
+ * Check the asymptotic escape criterion at the accepted phase point. Account for
+ * the exit energy and project the rotor when it becomes free.
  */
 void mini_md_depart_atoms(MiniMdBath *bath) {
     MoleculeSystem *ms = bath->trajectory.ms;
     const size_t count = linear_atoms_count(ms);
-    const double escape_radius = bath->params->rotor_bath_escape_radius;
+    const double boundary_radius = bath->params->R0;
     bool outside = false;
     for (size_t i = 1; i <= count; ++i) {
-        outside |= molecule_system_orbit(ms, i)[IR] >= escape_radius;
+        outside |= molecule_system_orbit(ms, i)[IR] >= boundary_radius;
     }
     if (!outside) {
         return;
@@ -228,13 +271,23 @@ void mini_md_depart_atoms(MiniMdBath *bath) {
     size_t exits = 0;
     for (size_t i = 0; i < count; ++i) {
         const double *orbit = molecule_system_orbit(ms, i + 1);
-        leaving[i] = orbit[IR] >= escape_radius && atom_can_escape(ms, i + 1, radial[i]);
+        leaving[i] = orbit[IR] >= boundary_radius && atom_can_escape(ms, i + 1, radial[i]);
         exits += leaving[i];
     }
     if (!exits) {
         return;
     }
 
+    const OrbitalVector com_momentum = vector3_scale(ms->m2.mass, bath->centre_velocity);
+    for (size_t i = 0; i < count; ++i) {
+        if (leaving[i]) {
+            const double *orbit = molecule_system_orbit(ms, i + 1);
+            const OrbitalVector momentum = orbit_cartesian_momentum(orbit, NULL);
+            const OrbitalVector outgoing = vector3_add(momentum, com_momentum);
+            bath->momentum_transfer = vector3_subtract(bath->momentum_transfer, outgoing);
+        }
+    }
+    bath->departed += exits;
     remove_atoms_in_lab(ms, leaving, &bath->centre_velocity);
     bath->energy.exit_change += observe_mini_md_energy(bath);
     bath->energy.segment_drift = 0.;
@@ -252,4 +305,21 @@ void mini_md_depart_atoms(MiniMdBath *bath) {
 double mini_md_bath_energy_residual(const MiniMdBathEnergy *energy) {
     return energy->current - energy->initial -
            (energy->drift + energy->entry_change + energy->exit_change + energy->projection_change);
+}
+
+/** @brief Report the active centre-of-mass energy balance of a completed bath history. */
+void mini_md_report_energy(const MiniMdBath *bath) {
+    const MiniMdBathEnergy *energy = &bath->energy;
+    const double residual = mini_md_bath_energy_residual(energy);
+    if (!isfinite(residual)) hawaii_fatal("Nonfinite mini-MD energy balance");
+
+    MINI_MD_HISTORY_SUMMARY("  Energy drift during propagation = %.3g hartree, "
+                            "balance residual = %.3g hartree\n",
+                            energy->drift, residual);
+    LOG_TO_FILE("# STATIONARY_ENERGY frame=active_com units=hartree initial=%.17g final=%.17g "
+                "drift=%.17g max_segment_drift=%.17g entry_change=%.17g exit_change=%.17g "
+                "projection_change=%.17g max_projection_change=%.17g residual=%.17g\n",
+                energy->initial, energy->current, energy->drift, energy->max_segment_drift,
+                energy->entry_change, energy->exit_change, energy->projection_change,
+                energy->max_projection_change, residual);
 }

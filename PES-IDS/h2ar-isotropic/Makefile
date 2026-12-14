@@ -15,15 +15,15 @@ H2AR_DIPOLE_OBJECTS := $(addprefix $(H2AR_OBJ)/dipole_,$(addsuffix .o,0 1 2 3 4)
 H2AR_CORRELATION_LIBS := $(addprefix $(H2AR_BUILD)/observable_,$(addsuffix .so,$(H2AR_COMPONENTS))) $(H2AR_BUILD)/h2ar23_observable.so
 H2AR_ENVELOPE_LIBS := $(addprefix $(H2AR_BUILD)/envelope_,$(addsuffix .so,$(H2AR_COMPONENTS)))
 H2AR_ENVELOPE_OBJECTS := $(addprefix $(H2AR_OBJ)/envelope_,$(addsuffix .o,$(H2AR_COMPONENTS)))
-H2AR_PRMU_LIBS := $(H2AR_BUILD)/hawaii_pes.so $(H2AR_BUILD)/envelope_pes.so \
+H2AR_FLUX_LIBS := $(H2AR_BUILD)/hawaii_pes.so $(H2AR_BUILD)/envelope_pes.so \
     $(addprefix $(H2AR_BUILD)/hawaii_dipole_,$(addsuffix .so,0 1 2 3 4)) \
     $(H2AR_ENVELOPE_LIBS)
 H2AR_TEST_OBJECTS := $(addprefix $(H2AR_OBJ)/test_,$(addsuffix .o,hawaii envelope components envelope_abi))
 
-.PHONY: h2ar-isotropic h2ar-isotropic-correlation h2ar-isotropic-prmu
-h2ar-isotropic: h2ar-isotropic-correlation h2ar-isotropic-prmu
+.PHONY: h2ar-isotropic h2ar-isotropic-correlation h2ar-isotropic-flux
+h2ar-isotropic: h2ar-isotropic-correlation h2ar-isotropic-flux
 h2ar-isotropic-correlation: $(H2AR_CORRELATION_LIBS)
-h2ar-isotropic-prmu: $(H2AR_PRMU_LIBS)
+h2ar-isotropic-flux: $(H2AR_FLUX_LIBS)
 
 $(H2AR_OBJ):
 	mkdir -p $@

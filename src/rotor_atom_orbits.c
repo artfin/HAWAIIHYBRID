@@ -48,6 +48,14 @@ static void shift_orbital_momentum(double *qp, OrbitalVector shift) {
     qp[IPPHI] += qp[IR] * sin(qp[ITHETA]) * vector3_dot(ep, shift);
 }
 
+void set_atom_pair_orbit(double orbit[ATOM_ORBIT_QP], double radius, OrbitalVector direction,
+                         OrbitalVector momentum) {
+    memset(orbit, 0, ATOM_ORBIT_QP * sizeof(*orbit));
+    vector3_spherical_angles(direction, &orbit[IPHI], &orbit[ITHETA]);
+    orbit[IR] = radius;
+    shift_orbital_momentum(orbit, momentum);
+}
+
 /**
  * @brief Sum the momenta of the other atoms for each mini-MD orbit.
  *

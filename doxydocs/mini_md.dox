@@ -2,43 +2,55 @@
  * @page mini_md Mini-MD of a linear rotor in an atomic bath
  *
  * Use `CALCULATION_TYPE = ROTOR_BATH_DYNAMICS` with a
- * `LINEAR_MOLECULE_REQ_INTEGER` and an `ATOM` to write one continuous
- * laboratory-frame dipole trace. The conditional reservoir uses the current
+ * `LINEAR_MOLECULE_REQ_INTEGER` and an `ATOM` to calculate the normalized
+ * laboratory-frame dipole autocorrelation. The conditional reservoir uses the current
  * gas-frame velocity of the rotor. Several atoms can be active concurrently.
- * The driver example is `example_configs/rotor-bath-coar-297K-trace.conf`.
- * The correlation is computed offline using scalar products of the Cartesian
- * dipoles at pairs of times and averaging over their time origins.
+ * From the repository root, run the driver with one input file.
+ * @code{.sh}
+ * HAWAII_SEED=927101 mpirun -np 4 ./driver.exe example_configs/rotor-bath-coar-297K-thermal.conf
+ * @endcode
+ * `TOTAL_TRAJECTORIES` is the total history count across MPI ranks. The driver
+ * assigns whole histories to ranks in round-robin order.
+ * Specify a finite positive `MASS` in electron masses in each `&MONOMER`
+ * block. The driver derives the pair reduced mass from the rotor mass and
+ * the mass of one bath atom.
  *
  * @section mini_md_initial_state Initial phase point
  *
  * The driver dispatches this mode to @ref run_rotor_bath_dynamics in
- * `src/hawaii.c`. The bath starts with no active atoms. It draws an isotropic
- * rotor axis and a uniform
- * angular-momentum direction in the perpendicular plane at magnitude
- * `INITIAL_J`. The shared linear-rotor angle and momentum transformations
- * assemble the phase point once. The initial laboratory
- * velocity of the molecule is a Maxwell draw, and incoming atoms are drawn
- * from the boundary flux when their arrival clock fires. The first arrival
- * initializes CVODE with the active pair and the common @ref rhs.
+ * `src/hawaii.c`. If `INITIAL_J` is given, the rotor starts at that fixed
+ * angular-momentum magnitude with an empty bath. Otherwise it samples a
+ * thermal angular momentum and draws an initial atom population from the
+ * Gibbs distribution inside the bath sphere. Both preparations draw an
+ * isotropic rotor axis, a uniform momentum direction in its perpendicular
+ * plane, and a Maxwell laboratory velocity. The reservoir draws subsequent
+ * arrivals from the boundary flux. The active set uses CVODE and the common
+ * @ref rhs.
  * @ref MiniMdBath owns the centre-of-mass velocity, energy balance, and
  * escape workspace. Its @ref Trajectory caches CVODE solvers by canonical
  * dimension and reloads the phase point when an atom enters or leaves.
  *
- * The rotor, laboratory velocities and arrival clocks draw from the
- * repository's mtwist MT19937 stream. Molecular-system setup initializes the
- * stream once, after the seed has been resolved and before dispatch. The trace
- * sidecar identifies the stream and seed.
+ * Rank zero uses `HAWAII_SEED` from the environment if set and generates a
+ * base seed otherwise. Molecular-system setup
+ * initializes a separate mtwist MT19937 stream on each rank. The rotor,
+ * laboratory velocities and arrival clocks use the next draws from that
+ * rank's stream. Replay a run with the same base seed and MPI rank count.
+ * Changing the rank count can change the sampled histories.
  *
  * In @ref run_rotor_bath_dynamics, each grid point advances the active system
- * and processes escapes, then samples and records the dipole.
- * The reservoir inserts arrivals after that sample. @ref mini_md_advance_bath
+ * and processes escapes, then evaluates the dipole if the point is retained.
+ * The reservoir inserts arrivals after sampling. @ref mini_md_advance_bath
  * rotates a free rotor analytically or calls @ref make_step with the selected
  * CVODE solver and a time bound. The rotor-bath step records the energy drift
  * before applying the angular-momentum and inertia update. The propagation,
  * escape criteria, and energy balance are in src/mini_md_bath.c.
  * The arrival clock and velocity sampling are in src/mini_md_reservoir.c.
  *
- * The bath evaluates torque and escape gradients at the accepted phase point.
+ * The positive radius @ref CalcParams::R0 in bohr sets both the insertion
+ * sphere and the minimum radius for escape. At the accepted phase point, an
+ * atom at or beyond this sphere must have outward radial velocity, a pair
+ * potential below \f$10^{-4}\f$ of its radial kinetic energy in magnitude,
+ * and a pair torque below the switching threshold to be removed.
  *
  * @section mini_md_dipole Permanent-dipole contract
  *
@@ -59,36 +71,30 @@
  * this readout contract. The required input dependence is a property of the
  * selected library.
  *
- * @section mini_md_trace_format Trace and metadata
+ * @section mini_md_correlation Correlation grid and output
  *
- * `CF_FILENAME` names the binary trace. The driver appends `.json` to that
- * resolved output path, so `stationary.bin` has sidecar `stationary.bin.json`.
- * The trace stores nine native-byte-order IEEE binary64 values per record.
- * The order is angular-momentum magnitude in \f$\hbar\f$, active atom count,
- * count inside the entry radius, then \f$\mu_x,0,\mu_y,0,\mu_z,0\f$. Record zero
- * is at time zero. The time between consecutive records is `SAMPLING_TIME` in
- * atomic time units.
+ * The dipoles and lags use the bath's `SAMPLING_TIME` grid.
+ * At positive pressure the driver checks consecutive windows of rotational,
+ * reservoir, and dipole observables. For at least eight production histories
+ * @ref mini_md_burn_in_pilot_agrees tests matched differences across independent
+ * pilot histories and sets a common cutoff. Smaller runs use the per-history
+ * check. Production dipoles are retained from the first sample following
+ * confirmation. The bath advances throughout. At zero pressure
+ * the free-rotor correlation starts at time zero. The maximum lag in sample
+ * intervals is half the full grid, rounded down.
  *
- * Sidecar schema version 1 contains these groups.
- *
- * - `trace` identifies the file, SHA-256, byte order, row layout and units,
- *   record count, and grid and recording intervals.
- * - `dynamics` specifies the RNG and seed, initial carrier and inertias,
- *   distortion, torque settings, and CVODE tolerance.
- * - `reservoir` specifies the inflow, temperature, pressure, masses and radii,
- *   arrival counts, entrance fingerprint, integrated arrival intensity, and
- *   molecule kinetic temperature. Undefined
- *   first-arrival or kinetic-temperature values are represented as JSON null.
- * - `energy` describes the balance below.
- * - `provenance` records the @ref DriverRunIdentity supplied by the driver.
- *   It includes the Git identifier, driver SHA-256, and paths and SHA-256 for
- *   the input file and loaded potential and primary dipole libraries.
- *
- * The trace producer uses the `sha256sum` utility already used by the build.
- * It publishes the sidecar by renaming a temporary file in the output directory
- * after successfully closing the trace. A retry invalidates any prior sidecar
- * before overwriting the binary. Offline readers can verify the record count
- * and SHA-256 before consuming a completed trace pair.
+ * @ref accumulate_dipole_autocorrelation_sums evaluates the Cartesian dot
+ * products at a common set of time origins for all lags using real GSL FFTs.
+ * Rank zero merges each history's raw sums in iteration order and divides
+ * every accumulated lag by the accumulated zero-lag sum.
+ * It writes `CF_FILENAME` in the standard text CF
+ * format with lags in atomic time units and dimensionless correlation values.
+ * After each history the correlation, block sums and diagnostics form one
+ * cumulative checkpoint. `PROJECT_NAME/rotor-bath-checkpoint` selects the
+ * latest complete snapshot and the usual result paths resolve to it.
+ * The startup messages record the Git commit, seed and paths of the
+ * configuration, potential and dipole libraries. Detailed reservoir,
+ * energy and burn-in diagnostics are available on stdout and in `hawaii.log`.
  *
  * @section mini_md_energy Open-bath energy diagnostics
  *
@@ -105,4 +111,18 @@
  *     +\Delta H_{\rm exit}+\Delta H_{\rm projection}+\mathrm{residual}.
  * \f]
  * The same balance is available in the `STATIONARY_ENERGY` log line.
+ * Each checkpoint includes `ar-count.dat`, `energy.dat`, and `momentum.dat`
+ * with the statistics at every `SAMPLING_TIME` node before arrivals.
+ * The Ar histograms use samples retained after burn-in.
+ * The momentum balance sums the laboratory momentum transferred by entering
+ * and leaving atoms.
+ *
+ * @section mini_md_spectral_processing Spectrum and uncertainties
+ *
+ * Run `driver.exe example_configs/rotor-bath-coar-297K-processing.conf` after
+ * the dynamics. `ROTOR_BATH_SPECTRUM` transforms the normalized dipole
+ * correlation and reports linewidths through the configured maximum J.
+ * The statistical input consists of sums over groups of histories.
+ * The same driver estimates errors for the spectrum and half widths using
+ * those groups.
  */

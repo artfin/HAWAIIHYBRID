@@ -35,6 +35,7 @@
  * <h3>List of available variables and functions in the input file:</h3>
  * <ol style="list-style-type: none; padding-left: 0;">
  *   <li>#<span class="list-counter"></span>. @ref subsec_calculation_type</li>
+ *   <li>#<span class="list-counter"></span>. @ref subsec_observable</li>
  *   <li>#<span class="list-counter"></span>. @ref subsec_pair_state</li>
  *   <li>#<span class="list-counter"></span>. @ref subsec_pair_reduced_mass</li>
  *   <li>#<span class="list-counter"></span>. @ref subsec_so_potential</li>
@@ -72,6 +73,7 @@
  *   <li>#<span class="list-counter"></span>. `USE_ZIMMERMANN_TRICK`</li>
  *   <li>#<span class="list-counter"></span>. `AVERAGE_TIME_BETWEEN_COLLISIONS`</li>
  *   <li>#<span class="list-counter"></span>. `MONOMER_TYPE`</li>
+ *   <li>#<span class="list-counter"></span>. `MASS`</li>
  *   <li>#<span class="list-counter"></span>. `DJ`</li>
  *   <li>#<span class="list-counter"></span>. `II`</li>
  *   <li>#<span class="list-counter"></span>. `INITIAL_J`</li>
@@ -129,18 +131,30 @@
  * This field is required and expected to be a plain string (no quotation marks). 
  * Note that there is no default value - the field must be explicitly provided. 
  * Supported calculation types:
- *   - `PR_MU` 
+ *   - `FLUX`
+ *   - `FLUX_TRANSITION_FREQUENCY_SAMPLING`
  *   - `CORRELATION_SINGLE` 
  *   - `CORRELATION_ARRAY` 
  *   - `PROCESSING` 
  *   - `CALCULATE_PHASE_SPACE_M0`
  *   - `CALCULATE_PHASE_SPACE_M2`
  *
+ * @subsection subsec_observable `OBSERVABLE`
+ * Set this keyword in `&INPUT` when `CALCULATION_TYPE = FLUX`.
+ * The supported values are `SPECTRUM` (the default) and `GORDON_LINEWIDTHS`.
+ * For `SPECTRUM`, `TOTAL_TRAJECTORIES` counts the contributions included
+ * across all iterations and MPI ranks. The sampler retries rejected proposals.
+ * For `GORDON_LINEWIDTHS`, the count applies to each line `R(J)` across all
+ * MPI ranks and includes contributions represented by interval midpoints.
+ * The Gordon output gives the lower-state `J` and the impact half-width in
+ * cm⁻¹ at the specified partial `PRESSURE` in Torr. See the
+ * [Gordon linewidths guide](@ref docs/gordon.md) for settings and diagnostics.
+ *
  * @subsection subsec_pair_state `PAIR_STATE` 
- * The pair state is specified using the keyword `PAIR_STATE` as a plain string 
- * (no quotation marks). This field is required, no default value is implied. 
- * This parameter is applicable for all calculation types except for `CALCULATION_PROCESSING`, 
- * where it's ignored. Available pair states: 
+ * Specify `PAIR_STATE` as an unquoted name for calculations that require a
+ * phase-space domain. For `OBSERVABLE = GORDON_LINEWIDTHS`, omit the keyword
+ * or specify `FREE_AND_METASTABLE`. Processing ignores the setting.
+ * The general phase-space samplers select from these states.
  *   - `FREE_AND_METASTABLE`
  *   - `BOUND`
  *   - `ALL`
@@ -148,6 +162,13 @@
  * @subsection subsec_pair_reduced_mass `PAIR_REDUCED_MASS` 
  * The reduced mass for a pair is specified as a floating-point number. This parameter is 
  * applicable for all calculation types except for `CALCULATION_PROCESSING`.
+ * For `ROTOR_BATH_DYNAMICS`, the driver derives the reduced mass from the two
+ * monomer masses. An explicitly supplied value must agree with the derived value.
+ *
+ * @subsection subsec_monomer_mass `MASS`
+ * Each `&MONOMER` block in `ROTOR_BATH_DYNAMICS` requires a finite positive
+ * `MASS` in electron masses. The first block specifies the rotor mass and
+ * the second block specifies the mass of an individual bath atom.
  *
  * @subsection subsec_so_potential `SO_POTENTIAL`
  * `SO_POTENTIAL` specifies a double-quoted string path to a dynamic library containing the 
@@ -174,6 +195,11 @@
  * @subsection subsec_so_dipole_2 `SO_DIPOLE.2` 
  *
  * @subsection subsec_temperature `TEMPERATURE` 
+ *
+ * @subsection subsec_pressure `PRESSURE`
+ * Specify the finite, nonnegative bath-gas partial pressure in Torr in
+ * `&INPUT`. The keyword is required for `ROTOR_BATH_DYNAMICS`.
+ * For `OBSERVABLE = GORDON_LINEWIDTHS`, the default is 748 Torr.
  *
  * @subsection subsec_temperatures `TEMPERATURES` 
  *
@@ -206,6 +232,11 @@
  * (See @ref execute_cf_to_sf)
  * @copybrief execute_cf_to_sf 
  * @copydetails execute_cf_to_sf 
+ *
+ * @subsection subsec_rotor_bath_spectrum ROTOR_BATH_SPECTRUM
+ * @copydetails execute_rotor_bath_spectrum
+ * See the @ref mini_md guide for the spectrum normalization, block
+ * uncertainty estimator and input files.
  * 
  * @subsection subsec_cmp `CMP` 
  * (See @ref execute_cmp)

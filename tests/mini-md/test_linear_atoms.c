@@ -1,10 +1,9 @@
 #define _GNU_SOURCE
 
+#include "dipole_correlation.h"
 #include "mini_md_bath.h"
-#include "mini_md_trace.h"
+#include "mini_md_burn_in.h"
 #include "rotor_atom_orbits.h"
-
-#include <unistd.h>
 
 enum { TEST_ATOMS = 9 };
 static const double inertia = 57080.;
@@ -291,8 +290,6 @@ static void zero_gradient(double *q, double *dVdq) {
 static void check_m2_departure(void) {
     const double mu = m_CO * m_Ar / (m_CO + m_Ar);
     const CalcParams params = {.R0 = 40.,
-                               .rotor_bath_escape_radius = 60.,
-                               .rotor_bath_temperature = 300.,
                                .rotor_bath_molecule_mass = m_CO,
                                .rotor_bath_atom_mass = m_Ar,
                                .rotor_bath_rigid_inertia = inertia,
@@ -313,7 +310,7 @@ static void check_m2_departure(void) {
     mini_md_enter_atom(&bath, outgoing);
     const void *pair_solver = bath.trajectory.cvode_mem;
     double sampled_orbit[ATOM_ORBIT_QP];
-    const double sigma = sqrt(params.rotor_bath_temperature / (kBinv_Hartree * mu));
+    const double sigma = sqrt(300. / (kBinv_Hartree * mu));
     sample_incoming_pair_orbit(sampled_orbit, mu, params.R0, sigma);
     if (memcmp(system.intermolecular_qp, outgoing, sizeof(outgoing))) {
         hawaii_fatal("Sampling an entry overwrote the active m2 orbit");
@@ -485,7 +482,7 @@ static MoleculeSystem fixed_probe_system(const CalcParams *params, double moment
 static void check_current_torques(const CalcParams *params) {
     pes = exit_probe_potential;
     dpes = exit_probe_gradient;
-    const double far[ATOM_ORBIT_QP] = {.3, 0., 1.1, 0., 65., 8.};
+    const double far[ATOM_ORBIT_QP] = {.3, 0., 1.1, 0., params->R0, 8.};
     const double near[ATOM_ORBIT_QP] = {.3, 0., 1.1, 0., 8., 2.};
 
     for (size_t count = 1; count <= 2; ++count) {
@@ -518,15 +515,16 @@ static void check_current_torques(const CalcParams *params) {
 /**
  * @brief Verify independent mini-MD escape and fixed-state energy bookkeeping.
  *
- * Exercise escape with the projection flag disabled, promotion of a survivor,
- * and separate energy jumps for last escape and free-rotor projection.
+ * Exercise escape at the shared boundary with the projection flag disabled,
+ * promotion of a survivor, and separate energy jumps for last escape and
+ * free-rotor projection.
  */
 static void check_escape_and_energy(const CalcParams *params) {
     pes = zero_potential;
     dpes = zero_gradient;
     MoleculeSystem ms = fixed_probe_system(params, 2.6);
     MiniMdBath bath = mini_md_init_bath(&ms, params, 2.);
-    const double far[ATOM_ORBIT_QP] = {.3, 0., 1.1, 0., 65., 8.};
+    const double far[ATOM_ORBIT_QP] = {.3, 0., 1.1, 0., params->R0, 8.};
     const double near[ATOM_ORBIT_QP] = {.3, 0., 1.1, 0., 8., 2.};
     const double initial = Hamiltonian(&ms);
     mini_md_enter_atom(&bath, far);
@@ -550,7 +548,7 @@ static void check_escape_and_energy(const CalcParams *params) {
     }
 
     /* Changing only R leaves the zero-PES, purely radial test energy unchanged. */
-    ms.intermolecular_qp[IR] = 65.;
+    ms.intermolecular_qp[IR] = params->R0;
     const double before_projection = monomer_kinetic_energy(&ms.m1);
     mini_md_depart_atoms(&bath);
     const double final = Hamiltonian(&ms);
@@ -621,9 +619,9 @@ static void check_projection_bin(const CalcParams *params) {
 /**
  * @brief Compare a sampled entrance's impact parameter with its Cartesian geometry.
  */
-static void check_sampled_impact(const CalcParams *params) {
+static void check_sampled_impact(const CalcParams *params, double thermal_energy) {
     const double mu = m_CO * m_Ar / (m_CO + m_Ar);
-    const double sigma = sqrt(params->rotor_bath_temperature / (kBinv_Hartree * mu));
+    const double sigma = sqrt(thermal_energy / mu);
     mt_seed32(392011);
     const double expected = params->R0 * sqrt(mt_drand());
     mt_seed32(392011);
@@ -642,53 +640,246 @@ static void check_sampled_impact(const CalcParams *params) {
     puts("Verified the sampled impact parameter and the reconstructed entrance geometry.");
 }
 
-/** @brief Publish a mini-MD trace with optional startup metadata absent. */
-static void check_trace_without_identity(void) {
-    char directory[] = "/tmp/hawaii-mini-md-trace-XXXXXX";
-    if (!mkdtemp(directory)) hawaii_fatal("Cannot create trace regression directory");
+/**
+ * @brief Verify the thermal mini-MD population before propagation at zero pair potential.
+ *
+ * The Gibbs integral reduces to the volume of the sampling shell. Choose the
+ * density for a unit Poisson mean and check the sampled occupancy statistics.
+ */
+static void check_thermal_fill(const CalcParams *params, double thermal_energy) {
+    const double volume = (4. * M_PI / 3.) * (pow(params->R0, 3.) - pow(params->sampler_Rmin, 3.));
+    const MiniMdThermalFill fill =
+        mini_md_prepare_thermal_fill(params, 1. / volume, thermal_energy);
+    if (fabs(fill.mean_atoms - 1.) > 1e-12) {
+        hawaii_fatal("The zero-PES thermal fill disagrees with the analytic shell volume");
+    }
 
-    char path[sizeof(directory) + sizeof("/stationary.bin") - 1];
-    char json_path[sizeof(path) + sizeof(".json") - 1];
-    snprintf(path, sizeof(path), "%s/stationary.bin", directory);
-    snprintf(json_path, sizeof(json_path), "%s.json", path);
+    MoleculeSystem ms = fixed_probe_system(params, 2.);
+    mt_seed32(927101);
+    const double sigma = sqrt(thermal_energy / m_Ar);
+    enum { HISTORIES = 2048 };
+    size_t total = 0, empty = 0, multiple = 0;
+    for (size_t history = 0; history < HISTORIES; ++history) {
+        MiniMdBath bath = mini_md_init_bath(&ms, params, 0.);
+        mini_md_draw_initial_atoms(&bath, &fill, sigma);
+        const size_t count = linear_atoms_count(&ms);
+        total += count;
+        empty += count == 0;
+        multiple += count >= 2;
+        mini_md_free_bath(&bath);
+    }
+    free_ms(&ms);
+    free(fill.cumulative_weight);
 
-    MiniMdTrace trace = mini_md_open_trace(path);
-    const double row[MINI_MD_TRACE_COLUMNS] = {0};
-    mini_md_write_trace_row(&trace, row);
-    mini_md_write_trace_row(&trace, row);
-
-    const CalcParams params = {.sampling_time = 200.};
-    const Monomer rotor = {0};
-    const MiniMdBathEnergy energy = {0};
-    const MiniMdMetadata metadata = {
-        .params = &params, .identity = NULL, .rotor = &rotor, .energy = &energy, .steps = 1};
-    mini_md_finish_trace(&trace, &metadata);
-
-    FILE *file = fopen(json_path, "r");
-    if (!file) hawaii_fatal("Cannot open the trace regression metadata");
-
-    const char *const fields[] = {
-        "\"configuration\": {\"path\": null,",
-        "\"potential\": {\"path\": null,",
-        "\"dipole\": {\"path\": null,",
+    const double empty_probability = exp(-1.);
+    const double multiple_probability = 1. - 2. * empty_probability;
+    const struct {
+        const char *description;
+        double measured, expected, variance;
+    } statistics[] = {
+        {"mean", (double)total / HISTORIES, 1., 1.},
+        {"empty fraction", (double)empty / HISTORIES, empty_probability,
+         empty_probability * (1. - empty_probability)},
+        {"multiple-atom fraction", (double)multiple / HISTORIES, multiple_probability,
+         multiple_probability * (1. - multiple_probability)},
     };
-    bool found[sizeof(fields) / sizeof(fields[0])] = {false};
-    char *line = NULL;
-    size_t capacity = 0;
-    while (getline(&line, &capacity, file) >= 0) {
-        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
-            found[i] |= strstr(line, fields[i]) != NULL;
+    for (size_t i = 0; i < sizeof(statistics) / sizeof(statistics[0]); ++i) {
+        const double tolerance = 5. * sqrt(statistics[i].variance / HISTORIES);
+        if (fabs(statistics[i].measured - statistics[i].expected) > tolerance) {
+            hawaii_fatal("Thermal fill %s %.6f differs from Poisson expectation %.6f",
+                         statistics[i].description, statistics[i].measured, statistics[i].expected);
         }
     }
-    const bool read_failed = ferror(file);
-    free(line);
-    const int close_status = fclose(file);
+    puts("Verified the zero-PES Gibbs shell volume and the Poisson thermal population.");
+}
 
-    if (unlink(json_path) != 0 || unlink(path) != 0 || rmdir(directory) != 0)
-        hawaii_fatal("Cannot remove the trace regression files");
-    if (read_failed || close_status != 0 || !found[0] || !found[1] || !found[2])
-        hawaii_fatal("The trace metadata must publish absent provenance paths as JSON null");
-    puts("Verified that absent provenance paths are written as JSON null.");
+/** @brief Compare the pooled rotor-bath FFT estimator with direct sums at fixed origins. */
+static void check_dipole_autocorrelation(void) {
+    enum { HISTORIES = 2, SAMPLES = 7, LAGS = 4 };
+    const CartesianDipole dipoles[HISTORIES][SAMPLES] = {
+        {{{1., 2., 0.}},
+         {{2., -1., 1.}},
+         {{0., 0., -1.}},
+         {{4., -1., 2.}},
+         {{-5., 3., 7.}},
+         {{6., 2., 0.}},
+         {{1., 9., -8.}}},
+        {{{2., 0., 1.}},
+         {{0., 1., -2.}},
+         {{3., 0., 0.}},
+         {{-1., 2., 3.}},
+         {{3., -2., 3.}},
+         {{0., 3., 0.}},
+         {{2., 10., -1.}}},
+    };
+    double sums[LAGS] = {0.};
+    double direct[LAGS] = {0.};
+    for (size_t history = 0; history < HISTORIES; ++history) {
+        if (!accumulate_dipole_autocorrelation_sums(dipoles[history], SAMPLES, sums, LAGS)) {
+            hawaii_fatal("Cannot accumulate test dipole sums");
+        }
+        for (size_t lag = 0; lag < LAGS; ++lag) {
+            for (size_t i = 0; i <= SAMPLES - LAGS; ++i) {
+                for (size_t axis = 0; axis < 3; ++axis) {
+                    direct[lag] += dipoles[history][i].component[axis] *
+                                   dipoles[history][i + lag].component[axis];
+                }
+            }
+            if (fabs(sums[lag] - direct[lag]) > 1e-12) {
+                hawaii_fatal("Rotor-bath FFT disagrees with direct dipole sums at lag %zu", lag);
+            }
+        }
+    }
+    if (!normalize_correlation_by_zero_lag(sums, LAGS) || sums[0] != 1.) {
+        hawaii_fatal("Rotor-bath normalized correlation must start at one");
+    }
+    for (size_t lag = 1; lag < LAGS; ++lag) {
+        if (fabs(sums[lag] - direct[lag] / direct[0]) > 1e-14) {
+            hawaii_fatal("Rotor-bath normalization disagrees with the pooled direct sums");
+        }
+    }
+    puts("Verified the fixed-origin dipole FFT and pooled zero-lag normalization.");
+}
+
+/** @brief Exercise automatic rotor-bath burn-in with deterministic diagnostic windows. */
+static void check_online_burn_in(void) {
+    const CalcParams params = {.sampling_time = 1.,
+                               .rotor_bath_rigid_inertia = 10.,
+                               .rotor_bath_cf_burn_in_tolerance = .25};
+    const RotorBathGrid grid = {
+        .max_lag = 8, .thermal_energy = 5., .sigma_molecule = 1., .sigma_atom = 1., .exposure = 1.};
+    const CartesianDipole vectors[] = {
+        {{1., 0., 0.}}, {{0., 1., 0.}}, {{-1., 0., 0.}}, {{0., -1., 0.}}};
+
+    /* This grid has a two-sample diagnostic lag and one sample per base batch. */
+    enum { FIRST_OBSERVATION = 2, WINDOW_SAMPLES = 16 };
+    enum {
+        BASE_CONFIRMATION = FIRST_OBSERVATION + 3 * WINDOW_SAMPLES - 1,
+        SHIFTED_CONFIRMATION = FIRST_OBSERVATION + 5 * WINDOW_SAMPLES - 1,
+        DOUBLED_CONFIRMATION = FIRST_OBSERVATION + 6 * WINDOW_SAMPLES - 1,
+    };
+    enum BurnInFixture {
+        STATIONARY,
+        FIXED_J,
+        BIN_EDGE_JITTER,
+        SHIFTED_HOLDOUT,
+        VELOCITY_DRIFT,
+        LATE_TRANSITIONS,
+        SERIAL_VELOCITY_NOISE,
+    };
+    const struct {
+        enum BurnInFixture fixture;
+        const char *description;
+        size_t latest_origin;
+        size_t expected_confirmation;
+    } cases[] = {
+        {STATIONARY, "stationary mixing at the deadline", BASE_CONFIRMATION + 1, BASE_CONFIRMATION},
+        {FIXED_J, "fixed-J plateau", 128, SIZE_MAX},
+        {BIN_EDGE_JITTER, "rotational bin-edge jitter", 128, SIZE_MAX},
+        {SHIFTED_HOLDOUT, "a shifted confirmation window", 128, SHIFTED_CONFIRMATION},
+        {VELOCITY_DRIFT, "persistent velocity drift", 128, SIZE_MAX},
+        {LATE_TRANSITIONS, "window growth after missed transitions", DOUBLED_CONFIRMATION + 1,
+         DOUBLED_CONFIRMATION},
+        {SERIAL_VELOCITY_NOISE, "window growth for serial uncertainty", DOUBLED_CONFIRMATION + 1,
+         DOUBLED_CONFIRMATION},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        MiniMdBurnIn *burn_in = mini_md_create_burn_in(&params, &grid, cases[i].latest_origin);
+        size_t confirmed = SIZE_MAX;
+        for (size_t k = 0; k < cases[i].latest_origin; ++k) {
+            const size_t sample = k < FIRST_OBSERVATION ? 0 : k - FIRST_OBSERVATION;
+            const size_t window = sample / WINDOW_SAMPLES;
+            double j = 1. + k % 2;
+            size_t active = 1;
+            OrbitalVector velocity = {1., 1., 1.};
+            switch (cases[i].fixture) {
+                case STATIONARY:
+                    break;
+                case FIXED_J:
+                    j = 1.;
+                    break;
+                case BIN_EDGE_JITTER:
+                    j = k % 2 ? 1.55 : 1.45;
+                    break;
+                case SHIFTED_HOLDOUT:
+                    /* The first and third log occupancies differ beyond tolerance. */
+                    active = 3 + (window < 2 ? window : 2);
+                    break;
+                case VELOCITY_DRIFT:
+                    velocity = (OrbitalVector){sqrt(3. * (1. + window)), 0., 0.};
+                    break;
+                case LATE_TRANSITIONS:
+                    if (window == 0) j = 1.;
+                    break;
+                case SERIAL_VELOCITY_NOISE: {
+                    /* Pairs of equal speeds widen the interval while preserving the mean. */
+                    const double deviation = (sample / 2) % 2 ? .25 : -.25;
+                    velocity = (OrbitalVector){sqrt(3. * (1. + deviation)), 0., 0.};
+                    break;
+                }
+            }
+            if (mini_md_observe_burn_in(burn_in, k, j, active, velocity, &vectors[k % 4])) {
+                confirmed = k;
+                break;
+            }
+        }
+        mini_md_free_burn_in(burn_in);
+        if (confirmed != cases[i].expected_confirmation) {
+            if (confirmed == SIZE_MAX) {
+                hawaii_fatal("Rotor-bath burn-in never confirmed for %s", cases[i].description);
+            }
+            if (cases[i].expected_confirmation == SIZE_MAX) {
+                hawaii_fatal("Rotor-bath burn-in falsely confirmed at step %zu for %s", confirmed,
+                             cases[i].description);
+            }
+            hawaii_fatal("Rotor-bath burn-in confirmed at step %zu for %s, expected step %zu",
+                         confirmed, cases[i].description, cases[i].expected_confirmation);
+        }
+    }
+    puts("Verified rotor-bath burn-in confirmation, drift rejection, and window growth.");
+}
+
+/** @brief Check common burn-in with paired histories, including drift and a trapped rotor. */
+static void check_ensemble_burn_in(void) {
+    enum { PILOTS = 8, FIRST_OBSERVATION = 2, WINDOW_SAMPLES = 16 };
+    const CalcParams params = {.sampling_time = 1.,
+                               .rotor_bath_rigid_inertia = 10.,
+                               .rotor_bath_pressure_bar = 1.,
+                               .rotor_bath_cf_burn_in_tolerance = .25,
+                               .total_trajectories = PILOTS};
+    const RotorBathGrid grid = {
+        .max_lag = 8, .thermal_energy = 5., .sigma_molecule = 1., .sigma_atom = 1., .exposure = 1.};
+    const CartesianDipole dipole = {{1., 0., 0.}};
+    assert(mini_md_burn_in_pilot_count(&params) == PILOTS);
+    enum BurnInFixture { STATIONARY, DRIFTING, TRAPPED };
+    for (int fixture = STATIONARY; fixture <= TRAPPED; ++fixture) {
+        MiniMdBurnIn *burn_in = mini_md_create_burn_in(&params, &grid, 128);
+        MiniMdBurnInPilot pilot = {0};
+        for (size_t history = 0; history < PILOTS; ++history) {
+            const size_t samples = mini_md_begin_burn_in_probe(burn_in);
+            assert(samples == FIRST_OBSERVATION + 3 * WINDOW_SAMPLES);
+            for (size_t k = 0; k < samples; ++k) {
+                const size_t sample = k < FIRST_OBSERVATION ? 0 : k - FIRST_OBSERVATION;
+                const double drift = fixture == DRIFTING ? .5 * (sample / WINDOW_SAMPLES) : 0.;
+                const double j = fixture == TRAPPED ? 1. : 1. + k % 2;
+                // Large differences between histories cancel in the matched window comparisons.
+                const OrbitalVector velocity = {sqrt(3. * (1. + history + drift)), 0., 0.};
+                mini_md_observe_burn_in(burn_in, k, j, 1, velocity, &dipole);
+            }
+            mini_md_add_burn_in_probe(burn_in, &pilot);
+        }
+        if (mini_md_burn_in_pilot_agrees(burn_in, &pilot, PILOTS) != (fixture == STATIONARY))
+            hawaii_fatal("Rotor-bath ensemble burn-in returned the wrong result for fixture %d",
+                         fixture);
+        if (!mini_md_grow_burn_in_probe(burn_in) ||
+            mini_md_begin_burn_in_probe(burn_in) != FIRST_OBSERVATION + 6 * WINDOW_SAMPLES ||
+            !mini_md_grow_burn_in_probe(burn_in) || mini_md_begin_burn_in_probe(burn_in) != 128 ||
+            mini_md_grow_burn_in_probe(burn_in)) {
+            hawaii_fatal("Rotor-bath ensemble windows did not respect the last possible origin");
+        }
+        mini_md_free_burn_in(burn_in);
+    }
+    puts("Verified matched pilot-window comparisons and the last permissible common origin.");
 }
 
 /**
@@ -707,17 +898,18 @@ int test_linear_atoms_static(int argc, char **argv) {
     check_lab_frame();
 
     const CalcParams params = {.R0 = 40.,
-                               .rotor_bath_escape_radius = 60.,
-                               .rotor_bath_temperature = 297.,
                                .rotor_bath_molecule_mass = m_CO,
                                .rotor_bath_atom_mass = m_Ar,
                                .rotor_bath_rigid_inertia = inertia,
                                .sampling_time = 200.,
+                               .sampler_Rmin = 3.,
                                .cvode_tolerance = 1e-8};
     check_current_torques(&params);
     check_escape_and_energy(&params);
     check_projection_bin(&params);
-    check_sampled_impact(&params);
+    const double thermal_energy = 297. / kBinv_Hartree;
+    check_sampled_impact(&params, thermal_energy);
+    check_thermal_fill(&params, thermal_energy);
     return 0;
 }
 
@@ -734,6 +926,8 @@ int test_linear_atoms(int argc, char **argv) {
     pes = zero_potential;
     dpes = zero_gradient;
     check_m2_departure();
-    check_trace_without_identity();
+    check_dipole_autocorrelation();
+    check_online_burn_in();
+    check_ensemble_burn_in();
     return 0;
 }

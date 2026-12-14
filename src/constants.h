@@ -26,6 +26,7 @@
 #define VkT            (HkT / HTOCM)                               // to use as:  -V[cm-1]*`VkT`/T
     
 #define BohrToAng 0.529177210903
+#define TORR_TO_BAR (1.01325 / 760.0)
 
 #define ZeroCoeff   (0.00361479637/(4.0*M_PI))
 #define SecondCoeff 13856114.29344114

@@ -804,33 +804,33 @@ void process_cf_for_He_Ar(double T)
 }
 
 /*
-void process_correlation_function() 
+void process_correlation_function()
 {
     double Temperature = 270.0;
 
     String_Builder sb{};
     CFnc cf{};
 
-    //const char *filename = "examples/CF-F-300.0.txt"; 
-    //const char *filename = "./CH4-CO2/CF-CH4-CO2-F-300.0.txt"; 
-    // const char *filename = "./CO-Ar/CF-CO-AR-300.0.txt"; 
-    
+    //const char *filename = "examples/CF-F-300.0.txt";
+    //const char *filename = "./CH4-CO2/CF-CH4-CO2-F-300.0.txt";
+    // const char *filename = "./CO-Ar/CF-CO-AR-300.0.txt";
+
     const char *filename = "MT_CO2_Ar/CF-F-270.0.txt";
     if (!read_correlation_function(filename, &sb, &cf)) {
         printf("ERROR: could not read the file '%s'!\n", filename);
         exit(1);
-    } 
-   
+    }
+
     printf("INFO: Loaded correlation function from %s\n", filename);
     printf("HEADER:\n %s\n\n", sb.items);
-    
+
     for (size_t i = 0; i < cf.len; ++i) {
-        cf.t[i] = cf.t[i] * ATU; 
+        cf.t[i] = cf.t[i] * ATU;
     }
 
     printf("Number of samples: %zu\n", cf.len);
     printf("t range: %.3e...%.3e\n", cf.t[0], cf.t[cf.len - 1]);
-    
+
     size_t EXT_RANGE_MIN = 8192; // far-infrared CO2-Ar: 70K-300K
     WingParams wp = fit_baseline(&cf, EXT_RANGE_MIN);
     // WingParams wp = { .A = 0.0, .B = 0.0, .C = 0.0 };
@@ -849,12 +849,12 @@ void process_correlation_function()
     printf("-------------------------------------\n");
 
     Spectrum spraw = compute_alpha(desymmetrize_sch(sf));
-    spraw.len = 20000;  
+    spraw.len = 20000;
     filename = "MT_CO2_Ar/sp_raw.txt";
     if (!writetxt(filename, spraw.nu, spraw.data, spraw.len, sb.items)) {
         printf("ERROR: could not write into the file '%s'!\n", filename);
     }
-   
+
     LOESS loess(sf.nu, sf.data, sf.len);
     double dnu = sf.nu[1] - sf.nu[0];
 
@@ -863,15 +863,16 @@ void process_correlation_function()
     size_t npoints = 3001;
     size_t wsmin = 30;
     double wsstep = 1.0;
-    size_t wsdelay = 100; 
-    std::vector<double> sfsmvals = loess.eval_linear_ws(2, numin, numax, npoints, wsmin, wsstep, wsdelay, dnu); 
+    size_t wsdelay = 100;
+    std::vector<double> sfsmvals = loess.eval_linear_ws(2, numin, numax, npoints, wsmin, wsstep,
+wsdelay, dnu);
 
     free(sf.nu);
     sf.nu = linspace(numin, numax, npoints);
-    memcpy(sf.data, sfsmvals.data(), npoints * sizeof(double)); 
+    memcpy(sf.data, sfsmvals.data(), npoints * sizeof(double));
     sf.len = npoints;
 
-    Spectrum spd3 = compute_alpha(desymmetrize_sch(sf)); 
+    Spectrum spd3 = compute_alpha(desymmetrize_sch(sf));
 
     filename = "MT_CO2_Ar/SPD3-F-270.0.txt";
     if (!writetxt(filename, spd3.nu, spd3.data, spd3.len, sb.items)) {
@@ -893,22 +894,22 @@ void process_spectral_function()
 
     SFnc sf{};
 
-    const char *filename = "examples/SF-PRMU-300.0.txt"; 
+    const char *filename = "examples/SF-FLUX-300.0.txt";
     if (!read_spectral_function(filename, &sb, &sf)) {
         printf("ERROR: could not read the file '%s'!\n", filename);
         exit(1);
-    } 
-   
+    }
+
     printf("INFO: Loaded spectral function from %s\n", filename);
     printf("HEADER:\n %s\n\n", sb.items);
-    
+
     printf("Number of samples: %zu\n", sf.len);
     printf("Frequency range: %.3lf...%.3lf\n", sf.nu[0], sf.nu[sf.len - 1]);
 
-    sf.Temperature = Temperature;    
-    Spectrum spd3 = compute_alpha(desymmetrize_sch(sf)); 
-  
-    filename = "SP-PRMU-300.0.txt";
+    sf.Temperature = Temperature;
+    Spectrum spd3 = compute_alpha(desymmetrize_sch(sf));
+
+    filename = "SP-FLUX-300.0.txt";
     if (!writetxt(filename, spd3.nu, spd3.data, spd3.len, sb.items)) {
         printf("ERROR: could not write into the file '%s'\n", filename);
     }

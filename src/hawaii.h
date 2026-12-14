@@ -28,9 +28,6 @@
 #include <gsl/gsl_fft_complex.h>
 #include <gsl/gsl_fft_halfcomplex.h>
 
-#include <gsl/gsl_rng.h>
-#include <gsl/gsl_randist.h>
-
 #define OMPI_SKIP_MPICXX
 
 #ifndef __cplusplus
@@ -366,13 +363,13 @@ extern const char *PAIR_STATES[PAIR_STATE_COUNT];
 
 typedef enum {
     CALCULATION_NONE,
-    CALCULATION_PR_MU,
+    CALCULATION_FLUX,
     CALCULATION_CORRELATION_SINGLE,
     CALCULATION_CORRELATION_ARRAY,
     CALCULATION_PROCESSING,
     CALCULATION_PHASE_SPACE_M0,
     CALCULATION_PHASE_SPACE_M2,
-    CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING,
+    CALCULATION_FLUX_TRANSITION_FREQUENCY_SAMPLING,
     CALCULATION_PARTITION_FUNCTION,
     CALCULATION_NMZ_FLUX,
     CALCULATION_ROTOR_BATH_DYNAMICS,
@@ -410,9 +407,15 @@ typedef enum {
     ENVELOPE_WINDOW_NONE,
 } EnvelopeWindow;
 
+typedef enum {
+    FLUX_OBSERVABLE_SPECTRUM,
+    FLUX_OBSERVABLE_GORDON_LINEWIDTHS,
+} FluxObservable;
+
 typedef struct {
     PairState ps;
     CalculationType calculation_type;
+    FluxObservable flux_observable;
 
     /* sampling */
     double sampler_Rmin; // a.u.
@@ -464,7 +467,7 @@ typedef struct {
     double Rcut; // distance at which the trajectory is forcefully stopped, a.u. 
     bool accelerate_averaging;
 
-    /* pr/mu spectral function calculation ONLY */   
+    /* Flux spectrum settings. */
     const char *sf_filename;
     bool translational_envelope; // false: Cartesian dipole; true: model-supplied channels
     size_t envelope_channels;
@@ -472,7 +475,7 @@ typedef struct {
     bool envelope_diagnostics;
     envelopePtr envelope_callback; // loaded by the driver from SO_ENVELOPE
     double ApproximateFrequencyMax; // cm-1
-    double R0; // initial distance, a.u. 
+    double R0;                      /* initial separation or rotor-bath boundary radius, in bohr */
     double average_time_between_collisions; // a.t.u.
     double *average_time_between_collisions_per_j; // a.t.u., array indexed by J
     size_t  num_average_time_between_collisions_per_j;
@@ -486,9 +489,13 @@ typedef struct {
     bool nmz_triangular;
     const char *nmz_provenance;
 
-    /* Laboratory dipole history and conditional reservoir. */
-    double rotor_bath_escape_radius;
-    double rotor_bath_temperature;
+    /* Gordon impact broadening of isolated rotational R(J) lines. */
+    size_t gordon_j_min, gordon_j_max;
+    double gordon_pressure_torr;
+    double impact_parameter_max; /* bohr */
+
+    /* Rotor-bath autocorrelation and conditional reservoir. */
+    double rotor_bath_cf_burn_in_tolerance;
     double rotor_bath_pressure_bar;
     double rotor_bath_molecule_mass;
     double rotor_bath_atom_mass;
@@ -501,7 +508,31 @@ typedef struct {
     const char **cf_filenames;
 } CalcParams;
 
+/** @brief Unweighted channel powers before and after windowing and FFT. */
+typedef struct {
+    double raw;
+    double windowed;
+    double fft;
+} ChannelPower;
 
+/** @brief State and work buffers for the FLUX spectral encounter. */
+typedef struct {
+    double temperature;
+    double rigid_inertia;
+    double coefficient;
+    size_t channel_count;
+    size_t frequency_count;
+    double *dipx;
+    double *dipy;
+    double *dipz;
+    double *envelope;
+    double *envelope_sample;
+    double *power_sum;
+    gsl_histogram *radius_histogram;
+    ChannelPower diagnostic_power;
+    double incoming_radial_speed;
+    double trajectory_weight;
+} FluxSpectrumEncounter;
 
 typedef enum {
     REJECT,
@@ -653,13 +684,18 @@ OrbitWorkspace *molecule_system_orbit_work(MoleculeSystem *ms, size_t index);
 size_t molecule_system_qp_size(const MoleculeSystem *ms);
 
 #ifdef USE_MPI
-struct DriverRunIdentity;
-int run_rotor_bath_dynamics(MoleculeSystem *ms, const CalcParams *params,
-                            const struct DriverRunIdentity *identity);
+enum { PAIR_HISTOGRAM_OUTPUT_COUNT = 6 };
+size_t pair_histogram_output_paths(const Monomer *first, const Monomer *second,
+                                   bool record_switches, const char **paths);
+int run_flux(MoleculeSystem *ms, CalcParams *params, double temperature, FluxObservable observable,
+             const char *directory, const char *linewidth_path, SFnc *spectrum);
+CFnc run_rotor_bath_dynamics(MoleculeSystem *ms, const CalcParams *params, double temperature,
+                             const char *directory);
 CFnc calculate_correlation_and_save(MoleculeSystem *ms, CalcParams *params, double Temperature);
-CFnc calculate_correlation_and_save_tests(MoleculeSystem *ms, CalcParams *params, double Temperature);
-SFnc calculate_spectral_function_using_prmu_representation_and_save(MoleculeSystem *ms, CalcParams *params, double Temperature);
-SFnc calculate_spectral_function_using_prmu_transition_frequency_sampling_and_save(MoleculeSystem *ms, CalcParams *params, double Temperature);
+SFnc calculate_flux_spectral_function_and_save(MoleculeSystem *ms, CalcParams *params,
+                                               double temperature);
+SFnc calculate_flux_tfs_spectral_function_and_save(MoleculeSystem *ms, CalcParams *params,
+                                                   double temperature);
 CFncArray calculate_correlation_array_and_save(MoleculeSystem *ms, CalcParams *params, double base_temperature);
 #endif // USE_MPI
 
@@ -697,11 +733,12 @@ OrbitalVector orbit_cartesian_momentum(const double orbit[ORBITAL_QP_SIZE],
 double Hamiltonian(MoleculeSystem *ms);
 
 double generate_open_uniform(void);
+double generate_exponential_wait(double mean);
 double generate_normal(double sigma);
 
-void linear_rotor_set_isotropic_angles(Monomer *rotor, double azimuth_draw, double polar_draw);
 double linear_rotor_canonical_p_phi(const Monomer *rotor, double local_momentum);
-void q_generator(MoleculeSystem *ms, CalcParams *params);
+void sample_rotor_at_fixed_j(Monomer *rotor, double j);
+void q_generator(MoleculeSystem *ms, const CalcParams *params);
 void p_generator(MoleculeSystem *ms, double Temperature);
 bool reject(MoleculeSystem *ms, double Temperature, double pesmin);
 
@@ -759,7 +796,7 @@ size_t* arena_linspace_size_t(Arena *a, size_t start, size_t end, size_t n);
 void send_histogram_and_reset(gsl_histogram *h);
 void recv_histogram_and_append(Arena *a, int source, gsl_histogram **h);
 gsl_histogram* gsl_histogram_extend_right(gsl_histogram* h, size_t add_bins);
-int write_histogram_ext(FILE *fp, gsl_histogram *h, int count);
+int write_histogram_ext(FILE *fp, gsl_histogram *h, double count);
 // ----------------------------------------------------------
 
 // ----------------------------------------------------------
@@ -804,6 +841,9 @@ bool writetxt(const char *filename, double *x, double *y, size_t len, const char
 
 bool write_correlation_function(const char *filename, CFnc cf);
 int write_correlation_function_ext(FILE *fp, CFnc cf);
+/** @brief Write a normalized rotor-bath CF with the metadata used by spectral processing. */
+int write_rotor_bath_correlation_ext(FILE *fp, CFnc cf, const CalcParams *params,
+                                     double distortion);
 
 bool write_spectral_function(const char *filename, SFnc sf);
 int write_spectral_function_ext(FILE *fp, SFnc sf);

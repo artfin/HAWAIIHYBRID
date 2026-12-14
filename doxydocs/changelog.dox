@@ -73,5 +73,9 @@
   * <li><b>17.09.2025</b> refactored setting up histograms (nswitch, jini, jfin) into separate functions to be reused in different calculation scenarios </li>
   * <li><b>17.09.2025</b> added sending nswitch histogram from slave processes to the master process in @ref calculate_correlation_and_save; refactored the main loop so that master process does not do any trajectory propagation</li>
   * <li><b>17.09.2025</b> added window_size_cap argument for the SMOOTH command in the configuration file (smoothing CH4-CO2 spectra for free states for 100-140K)</li>
+  * <li><b>14.12.2026</b> <b>Mini-MD.</b> Writes Ar populations and energy and linear momentum balances on the dipole sampling grid, with post-burn-in Ar histograms. Processes the normalized dipole spectrum through a driver configuration.</li>
+  * <li><b>14.12.2026</b> <b>Mini-MD.</b> Publishes a cumulative checkpoint after each completed history, including the correlation, spectral block sums, and agreed bath diagnostics.</li>
+  * <li><b>14.12.2026</b> <b>Mini-MD.</b> Moves the rotor and bath atom masses to `MASS` in their respective `&MONOMER` blocks, in electron masses.</li>
+  * <li><b>14.12.2026</b> <b>Gordon linewidths.</b> Adds `OBSERVABLE = GORDON_LINEWIDTHS` under `FLUX` for pressure-dependent `R(J)` half-widths, with Monte Carlo error and unresolved encounter bounds. Renames `PR_MU` and `PR_MU_TRANSITION_FREQUENCY_SAMPLING` to `FLUX` and `FLUX_TRANSITION_FREQUENCY_SAMPLING`.</li>
   * </ul>
   */

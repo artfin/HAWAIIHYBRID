@@ -15,6 +15,16 @@ void *atom_bath_grow(void *previous, size_t count, size_t size);
 uint64_t atom_entrance_fingerprint(const double orbit[ATOM_ORBIT_QP], size_t step);
 
 /**
+ * @brief Populate an isolated-pair orbit for an atom initially inside the rotor bath.
+ * @param[out] orbit Canonical phase point ordered by Phi, Theta and R.
+ * @param[in] radius Atom's distance from the molecule in bohr.
+ * @param[in] direction Unit vector from the molecule to the atom in the gas frame.
+ * @param[in] momentum Reduced mass times the relative velocity in atomic units.
+ */
+void set_atom_pair_orbit(double orbit[ATOM_ORBIT_QP], double radius, OrbitalVector direction,
+                         OrbitalVector momentum);
+
+/**
  * @brief Initialize the empty mini-MD bath around a configured linear molecule.
  *
  * Install the mixed kinetic term for the multi-atom mode. MoleculeSystem owns

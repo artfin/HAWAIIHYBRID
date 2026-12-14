@@ -1,16 +1,116 @@
 #include "mini_md_reservoir.h"
 
-/**
- * @brief Draw a laboratory velocity from the Maxwell gas distribution.
- *
- * Conditional mini-MD uses this for the initial molecule and for the unweighted
- * part of the atom proposal.
- */
-static OrbitalVector maxwell_velocity(double sigma) {
+#include <inttypes.h>
+#include <limits.h>
+
+enum {
+    THERMAL_RADIAL_CELLS = 512,
+    THERMAL_COSINE_CELLS = 128,
+    THERMAL_CELLS = THERMAL_RADIAL_CELLS * THERMAL_COSINE_CELLS,
+};
+
+OrbitalVector mini_md_draw_maxwell_velocity(double sigma) {
     const double x = generate_normal(sigma);
     const double y = generate_normal(sigma);
     const double z = generate_normal(sigma);
     return (OrbitalVector){x, y, z};
+}
+
+/** @brief Cubed radius at a radial cell edge, for integrating and sampling volume. */
+static double thermal_radius_cubed(const MiniMdThermalFill *fill, size_t edge) {
+    const double radius = fill->inner_radius + edge * fill->radial_step;
+    return radius * radius * radius;
+}
+
+MiniMdThermalFill mini_md_prepare_thermal_fill(const CalcParams *params, double density,
+                                               double thermal_energy) {
+    if (density == 0.) return (MiniMdThermalFill){0};
+
+    MiniMdThermalFill fill = {
+        .inner_radius = params->sampler_Rmin,
+        .radial_step = (params->R0 - params->sampler_Rmin) / THERMAL_RADIAL_CELLS,
+        .cumulative_weight = atom_bath_grow(NULL, THERMAL_CELLS, sizeof(double)),
+    };
+    const double cosine_step = 2. / THERMAL_COSINE_CELLS;
+    double cumulative = 0.;
+    for (size_t ir = 0; ir < THERMAL_RADIAL_CELLS; ++ir) {
+        const double lower = thermal_radius_cubed(&fill, ir);
+        const double upper = thermal_radius_cubed(&fill, ir + 1);
+        const double cell_volume = (2. * M_PI / 3.) * (upper - lower) * cosine_step;
+        const double radius = cbrt(lower + (upper - lower) / 2.);
+        for (size_t ic = 0; ic < THERMAL_COSINE_CELLS; ++ic) {
+            const double cosine = -1. + (ic + 0.5) * cosine_step;
+            // Pair PES arguments Phi, Theta, R, phi_CO, theta_CO with the rotor along z.
+            double q[] = {0., acos(cosine), radius, 0., 0.};
+            const double weight = cell_volume * exp(-pes(q) / thermal_energy);
+            if (!isfinite(weight)) {
+                hawaii_fatal(
+                    "Nonfinite rotor-bath thermal weight at R=%.17g bohr, cos(gamma)=%.17g. "
+                    "Check the PES domain and SAMPLER_RMIN",
+                    radius, cosine);
+            }
+            cumulative += weight;
+            fill.cumulative_weight[ir * THERMAL_COSINE_CELLS + ic] = cumulative;
+        }
+    }
+    fill.mean_atoms = density * cumulative;
+    if (!(fill.mean_atoms >= 0.) || !isfinite(fill.mean_atoms) || fill.mean_atoms >= INT_MAX) {
+        hawaii_fatal("Invalid mean initial rotor-bath population: %.17g", fill.mean_atoms);
+    }
+    return fill;
+}
+
+/** @brief Draw a spatial cell according to its Boltzmann-weighted volume. */
+static size_t draw_initial_atom_cell(const MiniMdThermalFill *fill) {
+    const double total = fill->cumulative_weight[THERMAL_CELLS - 1];
+    const double draw = fmin(mt_drand() * total, nextafter(total, 0.));
+    size_t lower = 0, upper = THERMAL_CELLS;
+    while (lower < upper) {
+        const size_t middle = lower + (upper - lower) / 2;
+        if (draw < fill->cumulative_weight[middle]) {
+            upper = middle;
+        } else {
+            lower = middle + 1;
+        }
+    }
+    return lower;
+}
+
+void mini_md_draw_initial_atoms(MiniMdBath *bath, const MiniMdThermalFill *fill,
+                                double sigma_atom) {
+    if (fill->mean_atoms == 0.) return;
+
+    MoleculeSystem *ms = bath->trajectory.ms;
+    assert(linear_atoms_count(ms) == 0);
+    const OrbitalVector molecule_velocity = bath->centre_velocity;
+    OrbitalVector axis, polar, azimuthal;
+    vector3_spherical_basis(ms->m1.qp[IPHI], ms->m1.qp[ITHETA], &axis, &polar, &azimuthal);
+
+    // Count a Poisson population by unit-rate exponential gaps over the mean exposure.
+    double remaining = fill->mean_atoms;
+    while (remaining > 0.) {
+        remaining += log(generate_open_uniform());
+        if (remaining <= 0.) break;
+
+        const size_t cell = draw_initial_atom_cell(fill);
+        const size_t ir = cell / THERMAL_COSINE_CELLS, ic = cell % THERMAL_COSINE_CELLS;
+        const double lower = thermal_radius_cubed(fill, ir);
+        const double upper = thermal_radius_cubed(fill, ir + 1);
+        const double radius = cbrt(lower + (upper - lower) * mt_drand());
+        const double cosine = -1. + (ic + generate_open_uniform()) * (2. / THERMAL_COSINE_CELLS);
+        const double sine = sqrt((1. - cosine) * (1. + cosine));
+        const double azimuth = 2. * M_PI * mt_drand();
+        const OrbitalVector transverse =
+            vector3_add(vector3_scale(cos(azimuth), polar), vector3_scale(sin(azimuth), azimuthal));
+        const OrbitalVector direction =
+            vector3_add(vector3_scale(cosine, axis), vector3_scale(sine, transverse));
+        const OrbitalVector atom_velocity = mini_md_draw_maxwell_velocity(sigma_atom);
+        const OrbitalVector momentum =
+            vector3_scale(ms->mu, vector3_subtract(atom_velocity, molecule_velocity));
+        double orbit[ATOM_ORBIT_QP];
+        set_atom_pair_orbit(orbit, radius, direction, momentum);
+        add_atom_in_lab(ms, orbit, &bath->centre_velocity);
+    }
 }
 
 /**
@@ -31,7 +131,7 @@ static void draw_conditional_entry(const MiniMdBath *bath, OrbitalVector molecul
         double atom_speed;
         /* Proposal proportional to (|v| + |V|) f_Ar(v). */
         if ((mean_speed + molecule_speed) * mt_drand() < molecule_speed) {
-            atom = maxwell_velocity(sigma);
+            atom = mini_md_draw_maxwell_velocity(sigma);
             atom_speed = vector3_norm(atom);
         } else {
             atom_speed = sample_flux_weighted_speed(sigma);
@@ -57,15 +157,12 @@ static void draw_conditional_entry(const MiniMdBath *bath, OrbitalVector molecul
                             direction, phi, psi);
 }
 
-/**
- * @brief Initialize the conditional reservoir with a thermal molecule.
- *
- * Use the gas-frame velocity and the first unit-exponential arrival threshold.
- */
-MiniMdArrivalClock mini_md_start_arrival_clock(MiniMdBath *bath, const RotorBathGrid *grid) {
-    MiniMdArrivalClock clock = {.next = grid->horizon, .first_entry = grid->horizon};
-    bath->centre_velocity = maxwell_velocity(grid->sigma_molecule);
-    clock.velocity = bath->centre_velocity;
+MiniMdArrivalClock mini_md_start_arrival_clock(const MiniMdBath *bath, const RotorBathGrid *grid) {
+    MoleculeSystem *ms = bath->trajectory.ms;
+    MiniMdArrivalClock clock = {.next = grid->horizon,
+                                .first_entry = grid->horizon,
+                                .peak = linear_atoms_count(ms),
+                                .velocity = linear_atoms_lab_velocity(ms, bath->centre_velocity)};
     const double speed = sqrt(vector3_dot(clock.velocity, clock.velocity));
     clock.previous_increment =
         grid->exposure * mean_maxwell_relative_speed(speed, grid->sigma_atom);
@@ -128,23 +225,30 @@ void mini_md_process_arrivals(MiniMdBath *bath, const RotorBathGrid *grid,
 }
 
 /**
- * @brief Transfer the mini-MD arrival diagnostics to the trace metadata.
+ * @brief Report the arrival diagnostics of a completed mini-MD history.
  *
- * Report the integrated conditional hazard and the molecule kinetic
- * temperature in kelvin over the sampled intervals.
+ * Summarize arrivals and the molecular kinetic temperature in kelvin over the
+ * sampled intervals. Write detailed statistics to the project log.
  */
-void mini_md_collect_arrival_statistics(const RotorBathGrid *grid, const MiniMdArrivalClock *clock,
-                                        MiniMdMetadata *metadata) {
-    const CalcParams *params = metadata->params;
-    metadata->first_entry = clock->first_entry;
-    metadata->entered = clock->entered;
-    metadata->peak = clock->peak;
-    metadata->entrance_fingerprint = clock->fingerprint;
+void mini_md_report_arrival_statistics(const MiniMdBath *bath, const RotorBathGrid *grid,
+                                       const MiniMdArrivalClock *clock) {
     const size_t intervals = grid->horizon - 1;
-    metadata->hazard_intervals = intervals;
-    metadata->integrated_hazard = clock->integrated_hazard;
+    double kinetic_temperature = 0.;
     if (intervals) {
-        metadata->kinetic_temperature = kBinv_Hartree * params->rotor_bath_molecule_mass *
-                                        clock->velocity_squared_sum / (3. * intervals);
+        kinetic_temperature = kBinv_Hartree * bath->params->rotor_bath_molecule_mass *
+                              clock->velocity_squared_sum / (3. * intervals);
     }
+    if (!isfinite(clock->integrated_hazard) || !isfinite(kinetic_temperature)) {
+        hawaii_fatal("Nonfinite mini-MD reservoir statistics");
+    }
+    MINI_MD_HISTORY_SUMMARY("  Bath arrivals = %zu, peak active atoms = %zu\n", clock->entered,
+                            clock->peak);
+    if (intervals) {
+        MINI_MD_HISTORY_SUMMARY("  Rotor kinetic temperature = %.3g K\n", kinetic_temperature);
+    }
+    LOG_TO_FILE("# STATIONARY_RESERVOIR conditional=1 integrated_hazard=%.17g intervals=%zu "
+                "co_kinetic_temperature_K=%.17g\n",
+                clock->integrated_hazard, intervals, kinetic_temperature);
+    LOG_TO_FILE("# ROTOR_BATH_HISTORY first=%zu entered=%zu peak=%zu checksum=%" PRIu64 "\n",
+                clock->first_entry, clock->entered, clock->peak, clock->fingerprint);
 }

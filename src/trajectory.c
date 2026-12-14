@@ -17,8 +17,26 @@ typedef struct TrajectorySolver {
     SUNLinearSolver LS;
     void *cvode_mem;
     Array temp_qp;
+    MoleculeSystem *system;
+    TrajectoryEvent event;
+    const void *event_data;
     struct TrajectorySolver *next;
 } TrajectorySolver;
+
+/** @brief Forward the solver's phase point to the shared molecular RHS. */
+static int solver_rhs(realtype time, N_Vector state, N_Vector derivative, void *data) {
+    TrajectorySolver *solver = data;
+    return rhs(time, state, derivative, solver->system);
+}
+
+/** @brief Evaluate a configured event on the solver's interpolated phase point. */
+static int solver_event(realtype time, N_Vector state, realtype *values, void *data) {
+    (void)time;
+    const TrajectorySolver *solver = data;
+    const Array phase_point = {.data = N_VGetArrayPointer(state), .n = solver->dimension};
+    values[0] = solver->event(phase_point, solver->event_data);
+    return isfinite(values[0]) ? 0 : -1;
+}
 
 /** @brief Set the scalar and vector tolerances for one cached solver. */
 static void set_solver_tolerance(TrajectorySolver *solver, realtype tolerance) {
@@ -58,6 +76,9 @@ static void add_trajectory_solver(Trajectory *traj, size_t dimension, double tim
     }
 
     solver->dimension = dimension;
+    solver->system = traj->ms;
+    solver->event = NULL;
+    solver->event_data = NULL;
     solver->y = make_vector(dim);
     solver->abstol = make_vector(dim);
     solver->cvode_mem = CVodeCreate(CV_BDF);
@@ -72,7 +93,7 @@ static void add_trajectory_solver(Trajectory *traj, size_t dimension, double tim
         NV_Ith_S(solver->ic, i) = solver->temp_qp.data[i];
     }
 
-    check_cvode_status(CVodeInit(solver->cvode_mem, rhs, time, solver->y), "CVodeInit");
+    check_cvode_status(CVodeInit(solver->cvode_mem, solver_rhs, time, solver->y), "CVodeInit");
     solver->A = SUNDenseMatrix(dim, dim);
     assert(solver->A != NULL);
     solver->LS = SUNDenseLinearSolver(solver->y, solver->A);
@@ -83,7 +104,7 @@ static void add_trajectory_solver(Trajectory *traj, size_t dimension, double tim
     set_solver_tolerance(solver, traj->reltol);
     CVodeSetMaxNumSteps(solver->cvode_mem, traj->mxsteps);
     CVodeSetMaxHnilWarns(solver->cvode_mem, -1);
-    check_cvode_status(CVodeSetUserData(solver->cvode_mem, traj->ms), "CVodeSetUserData");
+    check_cvode_status(CVodeSetUserData(solver->cvode_mem, solver), "CVodeSetUserData");
 
     solver->next = traj->solvers;
     traj->solvers = solver;
@@ -148,6 +169,28 @@ int reset_trajectory_from_system(Trajectory *traj, double time) {
     Array state = {.data = N_VGetArrayPointer(traj->y), .n = traj->DIM};
     get_qp_from_ms(traj->ms, &state);
     return CVodeReInit(traj->cvode_mem, time, traj->y);
+}
+
+/**
+ * @brief Track one zero crossing on the currently selected trajectory solver.
+ *
+ * A successful event is returned by make_step as CV_ROOT_RETURN with the
+ * interpolated state. The callback and its context remain set after a reset
+ * of that solver. The caller owns the context and selects the event direction
+ * (-1 for decreasing, +1 for increasing, 0 for either).
+ */
+int trajectory_set_event(Trajectory *traj, TrajectoryEvent event, const void *data, int direction) {
+    if (!event || direction < -1 || direction > 1) return CV_ILL_INPUT;
+    for (TrajectorySolver *solver = traj->solvers; solver; solver = solver->next) {
+        if (solver->cvode_mem == traj->cvode_mem) {
+            int status = CVodeRootInit(solver->cvode_mem, 1, solver_event);
+            if (status < 0) return status;
+            solver->event = event;
+            solver->event_data = data;
+            return CVodeSetRootDirection(solver->cvode_mem, &direction);
+        }
+    }
+    return CV_MEM_NULL;
 }
 
 /** @brief Release all CVODE solver instances owned by the trajectory. */

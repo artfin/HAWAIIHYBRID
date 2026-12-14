@@ -23,8 +23,11 @@
 #include "hep_hawaii.h"
 #include "loess.hpp"
 #include "nmz.h"
-#include "file_sha256.h"
-#include "mini_md_trace.h"
+#include "file_utils.h"
+#include "gordon.h"
+#include "mini_md_diagnostics.h"
+#include "mini_md_checkpoint.h"
+#include "mini_md_spectrum.h"
 #include <limits.h>
 
 #define FLAG_IMPLEMENTATION
@@ -104,8 +107,6 @@ typedef struct {
 
 typedef struct {
     const char *mode;
-    double escape_radius;
-    size_t seed;
 } CoarInput;
 
 typedef struct {
@@ -113,7 +114,14 @@ typedef struct {
     const char* output_filename;
     OverwritePolicy overwrite_policy;
     double reduced_mass;
-    double molecule_mass, atom_mass, pressure_bar;
+    double pressure_torr;
+    bool has_pressure;
+    bool has_observable;
+    bool has_nmz_escape_radius;
+    bool has_cf_burn_in_tolerance;
+    bool has_initial_j[2];
+    const char *gordon_keyword;
+    const char *spectrum_keyword;
     double Temperature;
     double *temperatures;
     size_t num_temperatures;
@@ -198,11 +206,9 @@ typedef enum {
     KEYWORD_OUTPUT_FILENAME,
 
     KEYWORD_CALCULATION_TYPE,
+    KEYWORD_OBSERVABLE,
     KEYWORD_PAIR_STATE,
     KEYWORD_PAIR_REDUCED_MASS,
-    KEYWORD_MOLECULE_MASS,
-    KEYWORD_ATOM_MASS,
-    KEYWORD_PRESSURE_BAR,
     KEYWORD_SO_POTENTIAL,
     KEYWORD_SO_DIPOLE,
     KEYWORD_SO_DIPOLE_1,
@@ -239,6 +245,7 @@ typedef enum {
     KEYWORD_SF_FILENAME,
     KEYWORD_CF_FILENAME,
     KEYWORD_CF_FILENAMES,
+    KEYWORD_CF_BURN_IN_TOLERANCE,
     KEYWORD_R0,
     KEYWORD_RCUT,
     KEYWORD_PARTIAL_PARTITION_FUNCTION_RATIO,
@@ -257,15 +264,19 @@ typedef enum {
     KEYWORD_NMZ_ESCAPE_RADIUS,
     KEYWORD_NMZ_TRIANGULAR,
     KEYWORD_COAR_MODE,
-    KEYWORD_COAR_SEED,
     KEYWORD_COAR_ESCAPE_RADIUS,
+    KEYWORD_PRESSURE,
+    KEYWORD_IMPACT_PARAMETER_MAX,
 
     /* MONOMER BLOCK */
     KEYWORD_MONOMER_TYPE,
+    KEYWORD_MASS,
     KEYWORD_DJ,
     KEYWORD_II,
 
     KEYWORD_INITIAL_J,
+    KEYWORD_J_MIN,
+    KEYWORD_J_MAX,
 
     KEYWORD_TORQUE_CACHE_LEN,
     KEYWORD_TORQUE_LIMIT,
@@ -299,11 +310,9 @@ const char *KEYWORDS[KEYWORD_COUNT] = {
     [KEYWORD_PROJECT_NAME] = "PROJECT_NAME",
     [KEYWORD_OUTPUT_FILENAME] = "OUTPUT_FILENAME",
     [KEYWORD_CALCULATION_TYPE] = "CALCULATION_TYPE",
+    [KEYWORD_OBSERVABLE] = "OBSERVABLE",
     [KEYWORD_PAIR_STATE] = "PAIR_STATE",
     [KEYWORD_PAIR_REDUCED_MASS] = "PAIR_REDUCED_MASS",
-    [KEYWORD_MOLECULE_MASS] = "MOLECULE_MASS",
-    [KEYWORD_ATOM_MASS] = "ATOM_MASS",
-    [KEYWORD_PRESSURE_BAR] = "PRESSURE_BAR",
     [KEYWORD_SO_POTENTIAL] = "SO_POTENTIAL",
     [KEYWORD_SO_DIPOLE] = "SO_DIPOLE",
     [KEYWORD_SO_DIPOLE_1] = "SO_DIPOLE.1",
@@ -335,6 +344,7 @@ const char *KEYWORDS[KEYWORD_COUNT] = {
     [KEYWORD_SF_FILENAME] = "SF_FILENAME",
     [KEYWORD_CF_FILENAME] = "CF_FILENAME",
     [KEYWORD_CF_FILENAMES] = "CF_FILENAMES",
+    [KEYWORD_CF_BURN_IN_TOLERANCE] = "CF_BURN_IN_TOLERANCE",
     [KEYWORD_R0] = "R0",
     [KEYWORD_RCUT] = "RCUT",
     [KEYWORD_PARTIAL_PARTITION_FUNCTION_RATIO] = "PARTIAL_PARTITION_FUNCTION_RATIO",
@@ -353,13 +363,17 @@ const char *KEYWORDS[KEYWORD_COUNT] = {
     [KEYWORD_NMZ_ESCAPE_RADIUS] = "NMZ_ESCAPE_RADIUS",
     [KEYWORD_NMZ_TRIANGULAR] = "NMZ_TRIANGULAR",
     [KEYWORD_COAR_MODE] = "COAR_MODE",
-    [KEYWORD_COAR_SEED] = "COAR_SEED",
     [KEYWORD_COAR_ESCAPE_RADIUS] = "COAR_ESCAPE_RADIUS",
+    [KEYWORD_PRESSURE] = "PRESSURE",
+    [KEYWORD_IMPACT_PARAMETER_MAX] = "IMPACT_PARAMETER_MAX",
     /* MONOMER BLOCK */
     [KEYWORD_MONOMER_TYPE] = "MONOMER_TYPE",
+    [KEYWORD_MASS] = "MASS",
     [KEYWORD_DJ] = "DJ",
     [KEYWORD_II] = "II",
     [KEYWORD_INITIAL_J] = "INITIAL_J",
+    [KEYWORD_J_MIN] = "J_MIN",
+    [KEYWORD_J_MAX] = "J_MAX",
     [KEYWORD_TORQUE_CACHE_LEN] = "TORQUE_CACHE_LEN",
     [KEYWORD_TORQUE_LIMIT] = "TORQUE_LIMIT",
     [KEYWORD_NSWITCH_HISTOGRAM_BINS] = "NSWITCH_HISTOGRAM_BINS",
@@ -374,17 +388,15 @@ const char *KEYWORDS[KEYWORD_COUNT] = {
     /* PROCESSING BLOCK */
     [KEYWORD_SPECTRUM_FREQUENCY_MAX] = "SPECTRUM_FREQUENCY_MAX",
 };
-static_assert(KEYWORD_COUNT == 75, "");
+static_assert(KEYWORD_COUNT == 78, "");
 
 Token_Type EXPECT_TOKEN_AFTER_KEYWORD[KEYWORD_COUNT] = {
     [KEYWORD_PROJECT_NAME] = TOKEN_DQSTRING,
     [KEYWORD_OUTPUT_FILENAME] = TOKEN_DQSTRING,
     [KEYWORD_CALCULATION_TYPE] = TOKEN_STRING,
+    [KEYWORD_OBSERVABLE] = TOKEN_STRING,
     [KEYWORD_PAIR_STATE] = TOKEN_STRING,
     [KEYWORD_PAIR_REDUCED_MASS] = TOKEN_FLOAT,
-    [KEYWORD_MOLECULE_MASS] = TOKEN_FLOAT,
-    [KEYWORD_ATOM_MASS] = TOKEN_FLOAT,
-    [KEYWORD_PRESSURE_BAR] = TOKEN_FLOAT,
     [KEYWORD_SO_POTENTIAL] = TOKEN_DQSTRING,
     [KEYWORD_SO_DIPOLE] = TOKEN_DQSTRING,
     [KEYWORD_SO_DIPOLE_1] = TOKEN_DQSTRING,
@@ -416,6 +428,7 @@ Token_Type EXPECT_TOKEN_AFTER_KEYWORD[KEYWORD_COUNT] = {
     [KEYWORD_SF_FILENAME] = TOKEN_DQSTRING,
     [KEYWORD_CF_FILENAME] = TOKEN_DQSTRING,
     [KEYWORD_CF_FILENAMES] = TOKEN_OCURLY,
+    [KEYWORD_CF_BURN_IN_TOLERANCE] = TOKEN_FLOAT,
     [KEYWORD_R0] = TOKEN_FLOAT,
     [KEYWORD_RCUT] = TOKEN_FLOAT,
     [KEYWORD_PARTIAL_PARTITION_FUNCTION_RATIO] = TOKEN_FLOAT,
@@ -434,13 +447,17 @@ Token_Type EXPECT_TOKEN_AFTER_KEYWORD[KEYWORD_COUNT] = {
     [KEYWORD_NMZ_ESCAPE_RADIUS] = TOKEN_FLOAT,
     [KEYWORD_NMZ_TRIANGULAR] = TOKEN_BOOLEAN,
     [KEYWORD_COAR_MODE] = TOKEN_DQSTRING,
-    [KEYWORD_COAR_SEED] = TOKEN_INTEGER,
     [KEYWORD_COAR_ESCAPE_RADIUS] = TOKEN_FLOAT,
+    [KEYWORD_PRESSURE] = TOKEN_FLOAT,
+    [KEYWORD_IMPACT_PARAMETER_MAX] = TOKEN_FLOAT,
     /* MONOMER BLOCK */
     [KEYWORD_MONOMER_TYPE] = TOKEN_STRING,
+    [KEYWORD_MASS] = TOKEN_FLOAT,
     [KEYWORD_DJ] = TOKEN_FLOAT,
     [KEYWORD_II] = TOKEN_OCURLY,
     [KEYWORD_INITIAL_J] = TOKEN_FLOAT,
+    [KEYWORD_J_MIN] = TOKEN_INTEGER,
+    [KEYWORD_J_MAX] = TOKEN_INTEGER,
     [KEYWORD_TORQUE_CACHE_LEN] = TOKEN_INTEGER,
     [KEYWORD_TORQUE_LIMIT] = TOKEN_FLOAT,
     [KEYWORD_NSWITCH_HISTOGRAM_BINS] = TOKEN_INTEGER,
@@ -550,40 +567,44 @@ typedef struct {
 } Funcalls;
 
 static const char *AVAILABLE_FUNCS[] = {
-    "READ_NMZ", "NMZ_MEMORY", "NMZ_SPECTRUM", "WRITE_NMZ",
-    "READ_CF", // docs (+), tests (+) 
-    "READ_SF", // docs (+), tests (+)
-    "READ_SPECTRUM", // docs (+)
-    "WRITE_CF", // tests (+), docs (+)
-    "WRITE_SF", // tests (+), docs (+)
+    "READ_NMZ",
+    "NMZ_MEMORY",
+    "NMZ_SPECTRUM",
+    "WRITE_NMZ",
+    "ROTOR_BATH_SPECTRUM",
+    "READ_CF",        // docs (+), tests (+)
+    "READ_SF",        // docs (+), tests (+)
+    "READ_SPECTRUM",  // docs (+)
+    "WRITE_CF",       // tests (+), docs (+)
+    "WRITE_SF",       // tests (+), docs (+)
     "WRITE_SPECTRUM", // tests (+), docs (+)
     "WRITE_FLOAT",
     "PRINT",
     "CF_TO_SF", // docs (+), tests (+)
-    // ADD for SPECTRA should work as ADD_SPECTRA 
-    "ADD", 
-    "ADD_SPECTRA", // tests (+), docs (+) 
-    "FIT_BASELINE", // tests (+), docs (+), is name descriptive enough?
-    "SMOOTH", // tests (+), docs (+)
+    // ADD for SPECTRA should work as ADD_SPECTRA
+    "ADD",
+    "ADD_SPECTRA",                           // tests (+), docs (+)
+    "FIT_BASELINE",                          // tests (+), docs (+), is name descriptive enough?
+    "SMOOTH",                                // tests (+), docs (+)
     "COMPUTE_Mn_CLASSICAL_DETAILED_BALANCE", // docs (+), tests (+)
-    "COMPUTE_Mn_QUANTUM_DETAILED_BALANCE", // docs (+), tests (+)
-    "AVERAGE_CFS", // docs (+)
-    "D1", // docs (+), tests (+)
-    "D2", // docs (+), tests (+)
+    "COMPUTE_Mn_QUANTUM_DETAILED_BALANCE",   // docs (+), tests (+)
+    "AVERAGE_CFS",                           // docs (+)
+    "D1",                                    // docs (+), tests (+)
+    "D2",                                    // docs (+), tests (+)
     "INV_D2",
-    "D3", // docs (+), tests (+)
-    "INV_D3", // tests (+) 
-    "D4",  // docs (+), tests (+)
-    "D4a",  // docs (+), tests (+)
-    "ALPHA", // docs (+), tests (+)
-    "DUP", // docs (+), tests (+)
-    "DUP2", // docs (+), tests (+) 
-    "SWAP", // tests (+) 
-    "ROT", // tests (+)
-    "CMP", // docs (+), tests (+)
-    "DROP", // docs (+), tests (+)
-    "DROP2", // docs (+), tests (+)
-    "INT3", // docs (+)
+    "D3",     // docs (+), tests (+)
+    "INV_D3", // tests (+)
+    "D4",     // docs (+), tests (+)
+    "D4a",    // docs (+), tests (+)
+    "ALPHA",  // docs (+), tests (+)
+    "DUP",    // docs (+), tests (+)
+    "DUP2",   // docs (+), tests (+)
+    "SWAP",   // tests (+)
+    "ROT",    // tests (+)
+    "CMP",    // docs (+), tests (+)
+    "DROP",   // docs (+), tests (+)
+    "DROP2",  // docs (+), tests (+)
+    "INT3",   // docs (+)
 };
 
 typedef struct {
@@ -833,10 +854,20 @@ bool get_token(Lexer *l) {
             skip_char(l); 
         }
 
+        const uint64_t magnitude_limit = (uint64_t)INT64_MAX + (sign < 0);
+        uint64_t magnitude = 0;
+        double large_magnitude = 0.;
+        bool integer_overflow = false;
         for (c = peek_char(l); c != '\0'; c = peek_char(l)) {
-            // TODO: check for overflow
             if (isdigit(c)) {
-                l->int_number = l->int_number * 10 + (int)(c - '0');
+                const unsigned digit = (unsigned)(c - '0');
+                if (!integer_overflow && magnitude <= (magnitude_limit - digit) / 10) {
+                    magnitude = magnitude * 10 + digit;
+                } else {
+                    if (!integer_overflow) large_magnitude = (double)magnitude;
+                    integer_overflow = true;
+                    large_magnitude = large_magnitude * 10. + digit;
+                }
                 skip_char(l);
             } else if (c == '.' || c == 'e' || c == 'E') {
                 is_float = true;
@@ -848,13 +879,17 @@ bool get_token(Lexer *l) {
             }
         }
 
-        l->int_number = sign * l->int_number;
-
-        if (!is_float) {        
+        if (!is_float) {
+            if (integer_overflow)
+                hawaii_fatal("%s:%d: integer literal is outside the signed 64-bit range",
+                             l->loc.input_path, l->loc.line_number);
+            l->int_number = sign < 0 && magnitude == (uint64_t)INT64_MAX + 1
+                                ? INT64_MIN
+                                : sign * (int64_t)magnitude;
             l->token_type = TOKEN_INTEGER;
         } else {
             l->token_type = TOKEN_FLOAT;
-            l->double_number = (double) l->int_number;
+            l->double_number = sign * (integer_overflow ? large_magnitude : (double)magnitude);
             if (peek_char(l) == '.') {
                 skip_char(l); // consume '.'
                 double fraction = 0.0;
@@ -884,7 +919,11 @@ bool get_token(Lexer *l) {
 
                 int exponent_value = 0;
                 for (c = peek_char(l); isdigit(c); c = peek_char(l)) {
-                    exponent_value = exponent_value*10 + (c - '0');
+                    const int digit = c - '0';
+                    if (exponent_value > (INT_MAX - digit) / 10)
+                        hawaii_fatal("%s:%d: floating-point exponent is outside the integer range",
+                                     l->loc.input_path, l->loc.line_number);
+                    exponent_value = exponent_value * 10 + digit;
                     skip_char(l);
                 }
                 
@@ -963,7 +1002,7 @@ static bool generate_zero_pes(const char *project_dir, size_t q_size, char **so_
            source_path, library_path);
     PRINT0("*****************************************************\n");
 
-    FILE *fp = fopen(source_path, "w");
+    FILE *fp = file_open_output(source_path, "w");
 
     if (fp == NULL) {
         ERROR("Failed to create generated zero-PES source '%s': %s\n",
@@ -994,6 +1033,8 @@ static bool generate_zero_pes(const char *project_dir, size_t q_size, char **so_
         goto defer;
     }
     fp = NULL;
+
+    if (!file_check_output_path(library_path)) goto defer;
 
     pid_t compiler_pid = fork();
     if (compiler_pid < 0) {
@@ -1061,6 +1102,7 @@ Output_Config setup_output_config(InputBlock *input_block, CalculationType calcu
 void prefix_output_filenames(const char *project_name, CalcParams *calc_params, Monomer *m1, Monomer *m2) 
 {
     if (calc_params->cf_filename != NULL) calc_params->cf_filename = prefix_with_dir(project_name, calc_params->cf_filename);
+
     if (calc_params->sf_filename != NULL) calc_params->sf_filename = prefix_with_dir(project_name, calc_params->sf_filename);
 
     for (size_t i = 0; i < calc_params->num_satellite_temperatures; ++i) {
@@ -1150,7 +1192,7 @@ void print_params(CalcParams *params) {
     printf("  cf_filename = %s\n", params->cf_filename);
     printf("  Rcut = %.5e\n", params->Rcut);
     printf("  accelerate_averaging = %d\n", params->accelerate_averaging);
-    printf("  --- pr/mu spectral function calculation ONLY --- \n"); 
+    printf("  --- flux-based spectral function calculation ONLY --- \n");
     printf("  sf_filename = %s\n", params->sf_filename);
     printf("  translational_envelope = %d\n", params->translational_envelope);
     printf("  envelope_channels = %zu\n", params->envelope_channels);
@@ -1415,9 +1457,9 @@ void get_and_expect_token(Lexer *l, Token_Type token) {
 }
 
 /**
- * @brief Read the shared input block for the configured calculation mode.
+ * @brief Read the shared input block before validating options for the selected calculation.
  *
- * Store the mini-MD reservoir and trace settings for validation after parsing.
+ * Track explicit options separately from defaults so validation can reject unsupported input.
  */
 void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
     Satellite_Temperatures st = {0};
@@ -1441,7 +1483,29 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
         
         Token_Type expect_token = EXPECT_TOKEN_AFTER_KEYWORD[keyword_type]; 
         get_and_expect_token(l, expect_token);
-        
+
+        switch (keyword_type) {
+            case KEYWORD_SF_FILENAME:
+            case KEYWORD_APPROXIMATEFREQUENCYMAX:
+            case KEYWORD_NITERATIONS:
+            case KEYWORD_IDENTICAL_MONOMERS:
+            case KEYWORD_SO_DIPOLE:
+            case KEYWORD_SO_DIPOLE_1:
+            case KEYWORD_SO_DIPOLE_2:
+            case KEYWORD_TRANSLATIONAL_ENVELOPE:
+            case KEYWORD_ENVELOPE_CHANNELS:
+            case KEYWORD_SO_ENVELOPE:
+            case KEYWORD_ENVELOPE_WINDOW:
+            case KEYWORD_ENVELOPE_DIAGNOSTICS:
+            case KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS:
+            case KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J:
+            case KEYWORD_WEIGHT_PER_J:
+                input_block->spectrum_keyword = KEYWORDS[keyword_type];
+                break;
+            default:
+                break;
+        }
+
         switch (keyword_type) {
             case KEYWORD_PROJECT_NAME: {
                 input_block->project_name = strdup(l->string_storage.items);
@@ -1452,8 +1516,8 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
             } break;
 
             case KEYWORD_CALCULATION_TYPE: {
-                if (strcasecmp(l->string_storage.items, "PR_MU") == 0) {
-                    params->calculation_type = CALCULATION_PR_MU;
+                if (strcasecmp(l->string_storage.items, "FLUX") == 0) {
+                    params->calculation_type = CALCULATION_FLUX;
                 } else if (strcasecmp(l->string_storage.items, "CORRELATION_SINGLE") == 0) {
                     params->calculation_type = CALCULATION_CORRELATION_SINGLE;
                 } else if (strcasecmp(l->string_storage.items, "CORRELATION_ARRAY") == 0) {
@@ -1464,12 +1528,15 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
                     params->calculation_type = CALCULATION_PHASE_SPACE_M2;
                 } else if (strcasecmp(l->string_storage.items, "PROCESSING") == 0) {
                     params->calculation_type = CALCULATION_PROCESSING;
-                } else if (strcasecmp(l->string_storage.items, "PR_MU_TRANSITION_FREQUENCY_SAMPLING") == 0) {
-                    params->calculation_type = CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING;
+                } else if (strcasecmp(l->string_storage.items,
+                                      "FLUX_TRANSITION_FREQUENCY_SAMPLING") == 0) {
+                    params->calculation_type = CALCULATION_FLUX_TRANSITION_FREQUENCY_SAMPLING;
                 } else if (strcasecmp(l->string_storage.items, "NMZ_FLUX") == 0) {
                     params->calculation_type = CALCULATION_NMZ_FLUX;
                 } else if (strcasecmp(l->string_storage.items, "ROTOR_BATH_DYNAMICS") == 0) {
                     params->calculation_type = CALCULATION_ROTOR_BATH_DYNAMICS;
+                } else if (strcasecmp(l->string_storage.items, "GORDON_LINEWIDTHS") == 0) {
+                    hawaii_fatal("Use CALCULATION_TYPE = FLUX and OBSERVABLE = GORDON_LINEWIDTHS");
                 } else if (strcasecmp(l->string_storage.items, "PARTITION_FUNCTION") == 0) {
                     params->calculation_type = CALCULATION_PARTITION_FUNCTION;
                 } else if (strcasecmp(l->string_storage.items, "MANUAL") == 0) {
@@ -1488,6 +1555,18 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
 
                 break;
             }
+            case KEYWORD_OBSERVABLE:
+                input_block->has_observable = true;
+                if (strcasecmp(l->string_storage.items, "SPECTRUM") == 0) {
+                    params->flux_observable = FLUX_OBSERVABLE_SPECTRUM;
+                } else if (strcasecmp(l->string_storage.items, "GORDON_LINEWIDTHS") == 0) {
+                    params->flux_observable = FLUX_OBSERVABLE_GORDON_LINEWIDTHS;
+                } else {
+                    hawaii_fatal("Unknown OBSERVABLE '%s' for FLUX. Use SPECTRUM or "
+                                 "GORDON_LINEWIDTHS",
+                                 l->string_storage.items);
+                }
+                break;
             case KEYWORD_PAIR_STATE: {
                 if (strcasecmp(l->string_storage.items, "FREE_AND_METASTABLE") == 0) {
                     params->ps = PAIR_STATE_FREE_AND_METASTABLE;
@@ -1510,31 +1589,34 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
                 break;
             }
             case KEYWORD_NMZ_KMAX: params->nmz_kmax = l->int_number; break;
-            case KEYWORD_NMZ_LAGS: params->nmz_lags = l->int_number; break;
+            case KEYWORD_NMZ_LAGS:
+                if (l->int_number < 0 || (uint64_t)l->int_number > SIZE_MAX)
+                    hawaii_fatal("NMZ_LAGS must be a nonnegative representable integer");
+                params->nmz_lags = l->int_number;
+                break;
             case KEYWORD_NMZ_LAG_STEP: params->nmz_lag_step = l->double_number; break;
-            case KEYWORD_NMZ_ESCAPE_RADIUS: params->nmz_escape_radius = l->double_number; break;
+            case KEYWORD_NMZ_ESCAPE_RADIUS:
+                params->nmz_escape_radius = l->double_number;
+                input_block->has_nmz_escape_radius = true;
+                break;
             case KEYWORD_NMZ_TRIANGULAR: params->nmz_triangular = l->boolean_value; break;
             case KEYWORD_COAR_MODE:
                 input_block->coar.mode = strdup(l->string_storage.items);
                 break;
-            case KEYWORD_COAR_SEED:
-                if (l->int_number <= 0 || (uint64_t)l->int_number > SIZE_MAX) {
-                    hawaii_fatal("COAR_SEED must be a positive representable integer");
-                }
-                input_block->coar.seed = l->int_number;
-                break;
             case KEYWORD_COAR_ESCAPE_RADIUS:
-                input_block->coar.escape_radius = l->double_number;
+                hawaii_fatal("COAR_ESCAPE_RADIUS is obsolete. ROTOR_BATH_DYNAMICS uses R0 for "
+                             "entry and exit");
                 break;
-            case KEYWORD_PAIR_REDUCED_MASS:       input_block->reduced_mass = l->double_number; break;
-            case KEYWORD_MOLECULE_MASS:
-                input_block->molecule_mass = l->double_number;
+            case KEYWORD_PRESSURE:
+                input_block->pressure_torr = l->double_number;
+                input_block->has_pressure = true;
                 break;
-            case KEYWORD_ATOM_MASS:
-                input_block->atom_mass = l->double_number;
+            case KEYWORD_IMPACT_PARAMETER_MAX:
+                input_block->gordon_keyword = KEYWORDS[keyword_type];
+                params->impact_parameter_max = l->double_number;
                 break;
-            case KEYWORD_PRESSURE_BAR:
-                input_block->pressure_bar = l->double_number;
+            case KEYWORD_PAIR_REDUCED_MASS:
+                input_block->reduced_mass = l->double_number;
                 break;
             case KEYWORD_SO_POTENTIAL:            input_block->so_potential = strdup(l->string_storage.items); break;
             case KEYWORD_SO_DIPOLE: {
@@ -1597,9 +1679,8 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
             }
             case KEYWORD_NITERATIONS:             params->niterations = l->int_number; break;
             case KEYWORD_TOTAL_TRAJECTORIES:
-                if (l->int_number < 0 || (uint64_t)l->int_number > SIZE_MAX) {
+                if (l->int_number < 0 || (uint64_t)l->int_number > SIZE_MAX)
                     hawaii_fatal("TOTAL_TRAJECTORIES must be a nonnegative representable integer");
-                }
                 params->total_trajectories = l->int_number;
                 break;
             case KEYWORD_CVODE_TOLERANCE:         params->cvode_tolerance = l->double_number; break;
@@ -1622,6 +1703,10 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
             case KEYWORD_HEP_PPF_NPOINTS:         params->hep_ppf_npoints = l->int_number; break;
             case KEYWORD_SF_FILENAME:             params->sf_filename = strdup(l->string_storage.items); break;
             case KEYWORD_CF_FILENAME:             params->cf_filename = strdup(l->string_storage.items); break;
+            case KEYWORD_CF_BURN_IN_TOLERANCE:
+                input_block->has_cf_burn_in_tolerance = true;
+                params->rotor_bath_cf_burn_in_tolerance = l->double_number;
+                break;
             case KEYWORD_CF_FILENAMES: {
                 while (true) {
                     get_and_expect_token(l, TOKEN_DQSTRING);
@@ -1657,10 +1742,19 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
             case KEYWORD_EVEN_J_SPIN_WEIGHT:      params->even_j_spin_weight = l->double_number; break;
             case KEYWORD_IDENTICAL_MONOMERS:      params->identical_monomers_setting = l->boolean_value ? IDENTICAL_MONOMERS_YES : IDENTICAL_MONOMERS_NO; break;
             case KEYWORD_ACCELERATE_AVERAGING:    params->accelerate_averaging = l->boolean_value; break;
-            case KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS: params->average_time_between_collisions = l->double_number; break;
+            case KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS:
+                if (!isfinite(l->double_number) || l->double_number < 0.)
+                    hawaii_fatal(
+                        "AVERAGE_TIME_BETWEEN_COLLISIONS requires a finite, nonnegative mean");
+                params->average_time_between_collisions = l->double_number;
+                break;
             case KEYWORD_AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J: {
                while(true) {
                    get_and_expect_token(l, TOKEN_FLOAT);
+                   if (!isfinite(l->double_number) || l->double_number < 0.)
+                       hawaii_fatal("AVERAGE_TIME_BETWEEN_COLLISIONS_PER_J requires finite, "
+                                    "nonnegative means (kappa=%zu)",
+                                    atbc_per_j.count + 1);
                    da_append(&atbc_per_j, l->double_number);
 
                    get_token(l);
@@ -1687,10 +1781,11 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
                break;
             }
             default: {
-              PRINT0("ERROR: %s:%d:%d: keyword '%s' cannot be used within &INPUT block\n",
-                     l->loc.input_path, l->loc.line_number, l->loc.line_offset-(int)l->token_len+1, l->string_storage.items);
-              exit(1);
-            } 
+                PRINT0("ERROR: %s:%d:%d: keyword '%s' cannot be used within &INPUT block\n",
+                       l->loc.input_path, l->loc.line_number,
+                       l->loc.line_offset - (int)l->token_len + 1, KEYWORDS[keyword_type]);
+                exit(1);
+            }
         }
     }
 
@@ -1710,15 +1805,23 @@ void parse_input_block(Lexer *l, InputBlock *input_block, CalcParams *params) {
     }
 }
 
-void parse_monomer_block(Lexer *l, Monomer *m) 
-{
+/**
+ * @brief Parse a monomer and, for the first monomer, any selected Gordon rotational lines.
+ *
+ * The optional calculation parameters belong to the first monomer's line selection;
+ * the calculation type is checked after reading all configuration blocks.
+ * @return Whether this block explicitly specified INITIAL_J.
+ */
+static bool parse_monomer_block(Lexer *l, Monomer *m, CalcParams *params,
+                                const char **gordon_keyword) {
     m->initial_j = -1.0;
+    bool has_initial_j = false;
 
     while (true) {
         get_token(l);
         if ((l->token_type == TOKEN_BLOCK) && (strcasecmp(l->string_storage.items, "&END") == 0)) {
             //print_lexeme(l);
-            return;
+            return has_initial_j;
         }
 
         expect_token(l, TOKEN_KEYWORD);
@@ -1752,6 +1855,11 @@ void parse_monomer_block(Lexer *l, Monomer *m)
                 
                 break;
             }
+            case KEYWORD_MASS:
+                if (!(l->double_number > 0.) || !isfinite(l->double_number))
+                    hawaii_fatal("MASS in &MONOMER must be finite and positive in electron masses");
+                m->mass = l->double_number;
+                break;
             case KEYWORD_DJ: m->DJ = l->double_number; break; 
             case KEYWORD_II: {
                get_and_expect_token(l, TOKEN_FLOAT);
@@ -1767,8 +1875,27 @@ void parse_monomer_block(Lexer *l, Monomer *m)
 
                get_and_expect_token(l, TOKEN_CCURLY);
                break;
-            } 
-            case KEYWORD_INITIAL_J:                  m->initial_j = l->double_number; break;
+            }
+            case KEYWORD_INITIAL_J:
+                m->initial_j = l->double_number;
+                has_initial_j = true;
+                break;
+            case KEYWORD_J_MIN:
+            case KEYWORD_J_MAX: {
+                if (!params)
+                    hawaii_fatal("%s belongs in the first &MONOMER block", KEYWORDS[keyword_type]);
+                if (l->int_number < 0 || l->int_number >= INT_MAX)
+                    hawaii_fatal("%s must be an integer between 0 and INT_MAX - 1",
+                                 KEYWORDS[keyword_type]);
+                const size_t j = (size_t)l->int_number;
+                if (keyword_type == KEYWORD_J_MIN) {
+                    params->gordon_j_min = j;
+                } else {
+                    params->gordon_j_max = j;
+                }
+                *gordon_keyword = KEYWORDS[keyword_type];
+                break;
+            }
             case KEYWORD_TORQUE_CACHE_LEN:           m->torque_cache_len = l->int_number; break;
             case KEYWORD_TORQUE_LIMIT:               m->torque_limit = l->double_number; break;
             case KEYWORD_NSWITCH_HISTOGRAM_BINS:     m->nswitch_histogram.nbins = l->int_number; break; 
@@ -1782,13 +1909,14 @@ void parse_monomer_block(Lexer *l, Monomer *m)
             case KEYWORD_JFIN_HISTOGRAM_FILENAME:    m->jfin_histogram_filename = strdup(l->string_storage.items); break;
  
             default: {
-              PRINT0("ERROR: %s:%d:%d: keyword '%s' cannot be used within &MONOMER block\n",
-                     l->loc.input_path, l->loc.line_number, l->loc.line_offset-(int)l->token_len+1, l->string_storage.items);
-              exit(1);
+                PRINT0("ERROR: %s:%d:%d: keyword '%s' cannot be used within &MONOMER block\n",
+                       l->loc.input_path, l->loc.line_number,
+                       l->loc.line_offset - (int)l->token_len + 1, KEYWORDS[keyword_type]);
+                exit(1);
             } 
         }
     }
-} 
+}
 
 void stack_push_with_type(Processing_Stack *stack, void *item, Stack_Item_Type typ, Loc *loc); 
 
@@ -1934,12 +2062,12 @@ void parse_processing_block(Lexer *l, Processing_Params *processing_params)
     }
 }
 
-/**
- * @brief Read the input, monomer, and processing blocks before dispatch.
- *
- * Apply each mode's required fields. Mini-MD validates its linear rotor and
- * atomic bath separately from the pair-state classification.
- */
+/** @brief Test whether FLUX is configured for Gordon linewidths. */
+static bool gordon_linewidths_selected(const CalcParams *params) {
+    return params->calculation_type == CALCULATION_FLUX &&
+           params->flux_observable == FLUX_OBSERVABLE_GORDON_LINEWIDTHS;
+}
+
 void parse_params(Lexer *l, CalcParams *calc_params, InputBlock *input_block, Monomer *m1,
                   Monomer *m2, Processing_Params *processing_params) {
     size_t monomer_blocks_count = 0;
@@ -1963,7 +2091,8 @@ void parse_params(Lexer *l, CalcParams *calc_params, InputBlock *input_block, Mo
                 exit(1);
             }
 
-            parse_monomer_block(l, m);
+            input_block->has_initial_j[monomer_blocks_count] = parse_monomer_block(
+                l, m, monomer_blocks_count == 0 ? calc_params : NULL, &input_block->gordon_keyword);
 
             m = m2;
             monomer_blocks_count++; 
@@ -1982,14 +2111,31 @@ void parse_params(Lexer *l, CalcParams *calc_params, InputBlock *input_block, Mo
             exit(1);
         }
     }
-    
-    if (calc_params->calculation_type == CALCULATION_NONE) {
+
+    const CalculationType type = calc_params->calculation_type;
+    if (type == CALCULATION_NONE) {
         PRINT0("ERROR: Required field missing: '%s'\n", KEYWORDS[KEYWORD_CALCULATION_TYPE]);
         exit(1);
-    } else if ((calc_params->calculation_type != CALCULATION_PROCESSING) &&
-               (calc_params->calculation_type != CALCULATION_ROTOR_BATH_DYNAMICS) &&
-               (calc_params->calculation_type != CALCULATION_PHASE_SPACE_M0) &&
-               (calc_params->calculation_type != CALCULATION_PARTITION_FUNCTION)) {
+    }
+    if (input_block->has_observable && type != CALCULATION_FLUX)
+        hawaii_fatal("OBSERVABLE is supported only for CALCULATION_TYPE = FLUX");
+    if ((m1->mass > 0. || m2->mass > 0.) && type != CALCULATION_ROTOR_BATH_DYNAMICS)
+        hawaii_fatal("MASS in &MONOMER is unsupported for CALCULATION_TYPE = %s. "
+                     "It applies to ROTOR_BATH_DYNAMICS",
+                     CALCULATION_TYPES[type]);
+
+    if (input_block->has_cf_burn_in_tolerance && type != CALCULATION_ROTOR_BATH_DYNAMICS)
+        hawaii_fatal("CF_BURN_IN_TOLERANCE is unsupported for CALCULATION_TYPE = %s",
+                     CALCULATION_TYPES[type]);
+
+    const bool gordon = gordon_linewidths_selected(calc_params);
+    if (input_block->has_pressure && !gordon && type != CALCULATION_ROTOR_BATH_DYNAMICS) {
+        hawaii_fatal("PRESSURE is unsupported for CALCULATION_TYPE = %s. "
+                     "Use PRESSURE for ROTOR_BATH_DYNAMICS or OBSERVABLE = GORDON_LINEWIDTHS",
+                     CALCULATION_TYPES[type]);
+    }
+    if (!gordon && type != CALCULATION_PROCESSING && type != CALCULATION_ROTOR_BATH_DYNAMICS &&
+        type != CALCULATION_PHASE_SPACE_M0 && type != CALCULATION_PARTITION_FUNCTION) {
         if (calc_params->ps == PAIR_STATE_NONE) {
             PRINT0("ERROR: Required field missing: '%s'\n", KEYWORDS[KEYWORD_PAIR_STATE]);
             exit(1);
@@ -1999,6 +2145,17 @@ void parse_params(Lexer *l, CalcParams *calc_params, InputBlock *input_block, Mo
             PRINT0("ERROR: Required field missing: '%s'\n", KEYWORDS[KEYWORD_TEMPERATURE]);
             exit(1);
         }
+    }
+
+    if (gordon) {
+        if (monomer_blocks_count != 2)
+            hawaii_fatal("GORDON_LINEWIDTHS requires two &MONOMER blocks");
+        if (input_block->spectrum_keyword)
+            hawaii_fatal("%s is not supported for OBSERVABLE = GORDON_LINEWIDTHS",
+                         input_block->spectrum_keyword);
+    } else if (input_block->gordon_keyword) {
+        hawaii_fatal("%s requires CALCULATION_TYPE = FLUX and OBSERVABLE = GORDON_LINEWIDTHS",
+                     input_block->gordon_keyword);
     }
 
     if (calc_params->calculation_type == CALCULATION_NMZ_FLUX) {
@@ -2200,18 +2357,18 @@ void expect_n_funcall_arguments(Funcall *func, size_t narguments) {
     }
 }
 
-
-bool execute_read_cf(Funcall *func, Processing_Stack *stack) 
+bool execute_read_cf(Funcall *func, Processing_Stack *stack)
 /**
- * @brief READ_CF reads a correlation function from a file specified by a string 
- * argument.  Expects exactly one string argument (the file path). 
- * The correlation function is read into a CFnc structure and pushed onto the processing stack. 
+ * @brief READ_CF reads a correlation function from a file specified by a string
+ * argument.  Expects exactly one string argument (the file path).
+ * The correlation function is read into a CFnc structure and pushed onto the processing stack.
  * The file may optionally contain a header with:
  *  - a line "# TEMPERATURE: <value>" (floating-point value, K)
  *  - a line "# AVERAGE OVER <value> TRAJECTORIES" (floating-point value).
  *
- * The time values are expected to be in atomic time units, and correlation function 
- * values are expected in (m^3*atomic unit of dipole^2) units.
+ * The time values are in atomic time units. The value units depend on the
+ * calculation mode. Equilibrium pair correlations use m^3 times squared
+ * atomic dipole units. The rotor-bath autocorrelation is dimensionless.
  */
 {
     expect_n_funcall_arguments(func, 1); 
@@ -3808,22 +3965,33 @@ bool execute_write_float(Funcall *func, Processing_Stack *stack, Output_Config *
         return false;
     }
 
-    // TODO: should we apply renaming strategy in case when we are overwriting an existing file? 
-    FILE *fp = fopen(filename, mode);
-    
-    //printf("format_str:\n");
-    //for (int i = 0; format_str[i] != '\0'; i++) {
-    //    printf("%c\n", format_str[i]);
-    //} 
-    size_t nchars = fprintf(fp, format_str, double_number);
+    // TODO: should we apply renaming strategy in case when we are overwriting an existing file?
+    FILE *fp = file_open_output(filename, mode);
+    if (!fp) {
+        ERROR("Cannot open output '%s': %s\n", filename, strerror(errno));
+        return false;
+    }
 
-    fclose(fp); 
-    
-    switch (mode[0]) { 
-    case 'w': INFO("Wrote %zu characters to '%s'\n", nchars, filename); break;
-    case 'a': INFO("Appended %zu characters to '%s'\n", nchars, filename); break;
-    default: UNREACHABLE("execute_write_float");
-    } 
+    // printf("format_str:\n");
+    // for (int i = 0; format_str[i] != '\0'; i++) {
+    //     printf("%c\n", format_str[i]);
+    // }
+    const int nchars = fprintf(fp, format_str, double_number);
+    if (fclose(fp) != 0 || nchars < 0) {
+        ERROR("Cannot write output '%s'\n", filename);
+        return false;
+    }
+
+    switch (mode[0]) {
+        case 'w':
+            INFO("Wrote %d characters to '%s'\n", nchars, filename);
+            break;
+        case 'a':
+            INFO("Appended %d characters to '%s'\n", nchars, filename);
+            break;
+        default:
+            UNREACHABLE("execute_write_float");
+    }
 
     return true; 
 }
@@ -4077,6 +4245,52 @@ fail:
     return false;
 }
 
+/**
+ * @brief Process a pooled mini-MD CF or block file into spectrum and HWHM tables.
+ *
+ * Arguments are input path, spectrum filename, linewidth filename, and the largest
+ * lower-state J. Output filenames are in PROJECT_NAME. SPECTRUM_FREQUENCY_MAX
+ * sets the upper wavenumber, with 160 cm^-1 used when it is omitted.
+ */
+static bool execute_rotor_bath_spectrum(const Funcall *func, const Processing_Params *params,
+                                        const Output_Config *oc) {
+    if (func->args.count != 4) {
+        ERROR("ROTOR_BATH_SPECTRUM expects input, spectrum, linewidths and maximum J\n");
+        return false;
+    }
+    const Funcall_Argument *args = func->args.items;
+    for (size_t i = 0; i < 3; ++i) {
+        if (args[i].name || args[i].typ != FUNCALL_ARGUMENT_STRING || !args[i].string_storage ||
+            !*args[i].string_storage) {
+            ERROR("ROTOR_BATH_SPECTRUM expects three nonempty positional paths\n");
+            return false;
+        }
+    }
+    if (args[3].name || args[3].typ != FUNCALL_ARGUMENT_INTEGER || args[3].int_number < 0 ||
+        args[3].int_number >= INT_MAX) {
+        ERROR("ROTOR_BATH_SPECTRUM expects a nonnegative maximum J below INT_MAX\n");
+        return false;
+    }
+    const double upper =
+        params->spectrum_frequency_max == 0. ? 160. : params->spectrum_frequency_max;
+    if (!(upper > 0.) || !isfinite(upper)) {
+        ERROR("ROTOR_BATH_SPECTRUM requires a finite positive SPECTRUM_FREQUENCY_MAX\n");
+        return false;
+    }
+    char *spectrum = oc->project_name ? prefix_with_dir(oc->project_name, args[1].string_storage)
+                                      : strdup(args[1].string_storage);
+    char *widths = oc->project_name ? prefix_with_dir(oc->project_name, args[2].string_storage)
+                                    : strdup(args[2].string_storage);
+    const bool success = spectrum && widths &&
+                         mini_md_process_spectrum(args[0].string_storage, spectrum, widths, upper,
+                                                  (size_t)args[3].int_number);
+    if (success)
+        INFO("Rotor-bath spectrum and linewidths written to '%s' and '%s'\n", spectrum, widths);
+    free(spectrum);
+    free(widths);
+    return success;
+}
+
 int run_processing(Processing_Params *processing_params, Output_Config *oc)
 {
     Processing_Stack stack = {0};
@@ -4100,36 +4314,38 @@ int run_processing(Processing_Params *processing_params, Output_Config *oc)
         if(nmz_on_stack&&((!strcasecmp(funcname,"DROP")&&stack.count<1)||((!strcasecmp(funcname,"DROP2")||!strcasecmp(funcname,"SWAP"))&&stack.count<2)||(!strcasecmp(funcname,"ROT")&&stack.count<3)))return_defer(1);
         if(nmz_command) {if(!execute_nmz(func,&stack,oc))return_defer(1);continue;}
 
-        if (strcasecmp(funcname, "READ_CF") == 0) {
+        if (strcasecmp(funcname, "ROTOR_BATH_SPECTRUM") == 0) {
+            if (!execute_rotor_bath_spectrum(func, processing_params, oc)) return_defer(1);
+        } else if (strcasecmp(funcname, "READ_CF") == 0) {
             if (!execute_read_cf(func, &stack)) return_defer(1);
 
         } else if (strcasecmp(funcname, "READ_SF") == 0) {
             if (!execute_read_sf(func, &stack)) return_defer(1);
 
         } else if (strcasecmp(funcname, "READ_SPECTRUM") == 0) {
-            if (!execute_read_spectrum(func, &stack)) return_defer(1); 
-        
+            if (!execute_read_spectrum(func, &stack)) return_defer(1);
+
         } else if (strcasecmp(funcname, "CF_TO_SF") == 0) {
-            if (!execute_cf_to_sf(func, &stack)) return_defer(1); 
-        
+            if (!execute_cf_to_sf(func, &stack)) return_defer(1);
+
         } else if (strcasecmp(funcname, "CMP") == 0) {
             stack.return_code = !execute_cmp(func, &stack);
 
         } else if (strcasecmp(funcname, "DROP") == 0) {
             if (!execute_drop(func, &stack)) return_defer(1);
-        
+
         } else if (strcasecmp(funcname, "DROP2") == 0) {
             if (!execute_drop2(func, &stack)) return_defer(1);
-        
+
         } else if (strcasecmp(funcname, "FIT_BASELINE") == 0) {
-            if (!execute_fit_baseline(func, &stack)) return_defer(1); 
-        
+            if (!execute_fit_baseline(func, &stack)) return_defer(1);
+
         } else if (strcasecmp(funcname, "AVERAGE_CFS") == 0) {
-            if (!execute_average_cfs(func, &stack)) return_defer(1); 
+            if (!execute_average_cfs(func, &stack)) return_defer(1);
 
         } else if (strcasecmp(funcname, "DUP") == 0) {
             if (!execute_dup(func, &stack)) return_defer(1);
-        
+
         } else if (strcasecmp(funcname, "DUP2") == 0) {
             if (!execute_dup2(func, &stack)) return_defer(1);
 
@@ -4141,10 +4357,10 @@ int run_processing(Processing_Params *processing_params, Output_Config *oc)
 
         } else if (strcasecmp(funcname, "PRINT") == 0) {
             if (!execute_print(func, &stack)) return_defer(1);
-        
+
         } else if (strcasecmp(funcname, "COMPUTE_Mn_CLASSICAL_DETAILED_BALANCE") == 0) {
             if (!execute_compute_mn_classical_detailed_balance(func, &stack, processing_params)) return_defer(1);
-        
+
         } else if (strcasecmp(funcname, "COMPUTE_Mn_QUANTUM_DETAILED_BALANCE") == 0) {
             if (!execute_compute_mn_quantum_detailed_balance(func, &stack, processing_params)) return_defer(1);
 
@@ -4163,7 +4379,7 @@ int run_processing(Processing_Params *processing_params, Output_Config *oc)
 
         } else if (strcasecmp(funcname, "D2") == 0) {
             if (!execute_D2(func, &stack)) return_defer(1);
-        
+
         } else if (strcasecmp(funcname, "INV_D2") == 0) {
             if (!execute_inv_D2(func, &stack)) return_defer(1);
 
@@ -4172,10 +4388,10 @@ int run_processing(Processing_Params *processing_params, Output_Config *oc)
 
         } else if (strcasecmp(funcname, "INV_D3") == 0) {
             if (!execute_inv_D3(func, &stack)) return_defer(1);
-        
+
         } else if (strcasecmp(funcname, "D4") == 0) {
             if (!execute_D4(func, &stack)) return_defer(1);
-        
+
         } else if (strcasecmp(funcname, "D4a") == 0) {
             if (!execute_D4a(func, &stack)) return_defer(1);
 
@@ -4184,11 +4400,11 @@ int run_processing(Processing_Params *processing_params, Output_Config *oc)
 
         } else if (strcasecmp(funcname, "WRITE_CF") == 0) {
             if (!execute_write_cf(func, &stack, oc)) return_defer(1);
-         
+
         } else if (strcasecmp(funcname, "WRITE_SF") == 0) {
             if (!execute_write_sf(func, &stack, oc)) return_defer(1);
 
-        } else if (strcasecmp(funcname, "WRITE_SPECTRUM") == 0) { 
+        } else if (strcasecmp(funcname, "WRITE_SPECTRUM") == 0) {
             if (!execute_write_spectrum(func, &stack, processing_params, oc)) return_defer(1);
 
         } else if (strcasecmp(funcname, "WRITE_FLOAT") == 0) {
@@ -4207,7 +4423,7 @@ int run_processing(Processing_Params *processing_params, Output_Config *oc)
             PRINT0("----------------------------------------\n");
             assert(false);
         }
-        
+
         _print0_margin = 0;
     }
 
@@ -4292,8 +4508,8 @@ static void validate_envelope_config(const InputBlock *input, const CalcParams *
         }
         return;
     }
-    if (params->calculation_type != CALCULATION_PR_MU) {
-        hawaii_fatal("TRANSLATIONAL_ENVELOPE is supported only for CALCULATION_TYPE = PR_MU");
+    if (params->calculation_type != CALCULATION_FLUX) {
+        hawaii_fatal("TRANSLATIONAL_ENVELOPE is supported only for CALCULATION_TYPE = FLUX");
     }
     if (params->envelope_channels == 0 || input->so_envelope == NULL || input->so_envelope[0] == '\0') {
         hawaii_fatal("translational envelopes require ENVELOPE_CHANNELS > 0 and SO_ENVELOPE");
@@ -4354,11 +4570,6 @@ static DipoleModule *load_dipole(DipoleModules *modules, const char *filepath)
     return module;
 }
 
-/**
- * @brief Load the dipole library or libraries declared by the driver input.
- *
- * The mini-MD trace uses one dipole callback for the reference rotor.
- */
 static void load_dipoles(DipoleModules *modules, const InputBlock *input,
                          CalculationType calculation_type)
 {
@@ -4366,8 +4577,8 @@ static void load_dipoles(DipoleModules *modules, const InputBlock *input,
     DipoleModule *first = load_dipole(modules, input->so_dipole_1);
     DipoleModule *second =
         input->so_dipole_2 != NULL ? load_dipole(modules, input->so_dipole_2) : first;
-    if ((calculation_type == CALCULATION_PR_MU ||
-         calculation_type == CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING ||
+    if ((calculation_type == CALCULATION_FLUX ||
+         calculation_type == CALCULATION_FLUX_TRANSITION_FREQUENCY_SAMPLING ||
          calculation_type == CALCULATION_NMZ_FLUX ||
          calculation_type == CALCULATION_ROTOR_BATH_DYNAMICS) &&
         first != second) {
@@ -4419,12 +4630,8 @@ void setup_pes(InputBlock *input_block)
     pes_init = load_symbol(so_handle, "pes_init", allow_undefined);
     
     if (pes_init != NULL) {
-        if (_wrank == 0) {
-            printf("INFO: found init function for pes. Initializing...\n");
-            pes_init(); 
-        } else {
-            pes_init();
-        }
+        PRINT0("INFO: found init function for pes. Initializing...\n");
+        pes_init();
     } else {
         PRINT0("INFO: no 'pes_init' function found\n");
     }
@@ -4440,37 +4647,39 @@ void setup_pes(InputBlock *input_block)
 }
 
 /**
- * @brief Fingerprint the library that supplied a loaded model callback.
+ * @brief Derive distinct mtwist streams while preserving the original rank-zero seed.
  *
- * The loader-resolved path identifies the actual library used by the driver.
- * The borrowed path is valid while the driver retains the loaded model.
+ * The old 32-bit mtwist initializer uses seed 4357 for zero. Skip zero in the
+ * worker seed cycle so it cannot alias the stream seeded with 4357.
  */
-static void identify_loaded_library(const void *callback, DriverFileIdentity *file) {
-    if (!callback) {
-        *file = (DriverFileIdentity){0};
-        return;
-    }
-
-    Dl_info library;
-    if (!dladdr(callback, &library) || !library.dli_fname) {
-        hawaii_fatal("Cannot identify the library for a loaded model callback");
-    }
-    file->path = library.dli_fname;
-    compute_file_sha256(file->path, file->sha256);
+static size_t calculation_rank_seed(uint64_t run_seed, int rank) {
+    if (rank == 0) return (size_t)run_seed;
+    const uint32_t seed32 = (uint32_t)run_seed;
+    const uint64_t effective_seed = seed32 ? seed32 : 4357u;
+    const uint64_t offset = UINT64_C(104729) * (uint64_t)rank;
+    return 1 + (size_t)((effective_seed - 1 + offset) % UINT32_MAX);
 }
 
 /**
- * @brief Collect the metadata for a rotor-bath run after loading its model callbacks.
+ * @brief Set up one native pair and mtwist stream per rank for Mini-MD and Gordon.
  *
- * Library paths remain valid while the driver retains the loaded libraries.
+ * Resolve the run seed on rank zero and derive each stream with the same rule.
+ * Rank zero reports the seeds through the shared logging interface.
  */
-static DriverRunIdentity collect_driver_run_identity(const char *configuration) {
-    DriverRunIdentity identity = {.git_commit = GIT_COMMIT, .configuration.path = configuration};
-    compute_file_sha256("/proc/self/exe", identity.executable_sha256);
-    compute_file_sha256(configuration, identity.configuration.sha256);
-    identify_loaded_library((const void *)pes, &identity.potential);
-    identify_loaded_library((const void *)dipole_1, &identity.dipole);
-    return identity;
+static MoleculeSystem setup_mpi_pair(double reduced_mass, Monomer *first, Monomer *second) {
+    uint64_t run_seed = 0;
+    if (_wrank == 0) run_seed = resolve_random_seed(0);
+    MPI_Bcast(&run_seed, 1, MPI_UINT64_T, 0, MPI_COMM_WORLD);
+    const size_t seed = calculation_rank_seed(run_seed, _wrank);
+    MoleculeSystem system =
+        init_ms_from_monomers_with_resolved_seed(reduced_mass, first, second, seed);
+    if (_wsize > 1) {
+        PRINT0("  MPI rank seeds\n");
+        for (int rank = 0; rank < _wsize; ++rank) {
+            PRINT0("    Rank %d = %zu\n", rank, calculation_rank_seed(run_seed, rank));
+        }
+    }
+    return system;
 }
 
 void usage()
@@ -4647,7 +4856,7 @@ void collect_and_display_node_info()
             }
             sb_append_cstring(&sb, "\n");
 
-            printf("%s", sb.items);
+            PRINT0("%s", sb.items);
 
             sb_free(&sb); 
         }
@@ -4665,63 +4874,262 @@ static uint64_t nmz_file_hash(const char *path) {
 }
 
 /**
- * @brief Validate the rotor-bath input and prepare the requantized history.
+ * @brief Validate molecular and impact settings for the Gordon calculation.
+ *
+ * R0 and the impact cutoff are in bohr. The collision horizon is in atomic units of time.
+ */
+static void configure_gordon_linewidths(const InputBlock *input, CalcParams *params,
+                                        const Monomer *rotor, const Monomer *atom) {
+    if (rotor->t != LINEAR_MOLECULE || atom->t != ATOM || !isfinite(rotor->II[0]) ||
+        !(rotor->II[0] > 0.) || rotor->II[0] != rotor->II[1] || rotor->II[2] != 0. ||
+        rotor->DJ != 0.) {
+        hawaii_fatal("GORDON_LINEWIDTHS requires a rigid LINEAR_MOLECULE with II={I,I,0} "
+                     "and an ATOM");
+    }
+    if (!input->so_potential || !*input->so_potential || !isfinite(input->Temperature) ||
+        !(input->Temperature > 0.) || !isfinite(input->reduced_mass) ||
+        !(input->reduced_mass > 0.)) {
+        hawaii_fatal("GORDON_LINEWIDTHS requires SO_POTENTIAL, positive TEMPERATURE and "
+                     "positive PAIR_REDUCED_MASS");
+    }
+    if (params->ps != PAIR_STATE_NONE && params->ps != PAIR_STATE_FREE_AND_METASTABLE)
+        hawaii_fatal("GORDON_LINEWIDTHS uses PAIR_STATE = FREE_AND_METASTABLE");
+
+    if (input->has_initial_j[0] || input->has_initial_j[1])
+        hawaii_fatal("GORDON_LINEWIDTHS uses J_MIN and J_MAX. INITIAL_J is unsupported");
+    if (params->gordon_j_min > params->gordon_j_max)
+        hawaii_fatal("GORDON_LINEWIDTHS requires J_MIN <= J_MAX");
+    if (params->total_trajectories < 2)
+        hawaii_fatal("GORDON_LINEWIDTHS requires TOTAL_TRAJECTORIES >= 2 per line");
+
+    if (params->MaxTrajectoryLength < 2 || !(params->sampling_time > 0.) ||
+        !isfinite(params->sampling_time) ||
+        !isfinite((params->MaxTrajectoryLength - 1) * params->sampling_time)) {
+        hawaii_fatal("GORDON_LINEWIDTHS requires MAXTRAJECTORYLENGTH >= 2 and positive "
+                     "SAMPLING_TIME defining a finite encounter duration");
+    }
+    params->gordon_pressure_torr = input->has_pressure ? input->pressure_torr : 748.;
+    if (!isfinite(params->gordon_pressure_torr) || params->gordon_pressure_torr < 0. ||
+        !isfinite(params->R0) || !isfinite(params->impact_parameter_max) ||
+        !(params->impact_parameter_max > 0. && params->impact_parameter_max < params->R0) ||
+        !isfinite(params->cvode_tolerance) || !(params->cvode_tolerance > 0.)) {
+        hawaii_fatal("GORDON_LINEWIDTHS requires nonnegative PRESSURE in Torr, "
+                     "0 < IMPACT_PARAMETER_MAX < R0, and positive CVODE_TOLERANCE");
+    }
+}
+
+/**
+ * @brief Validate the rotor-bath model and configure its sampling and lag grids.
  */
 static void configure_rotor_bath_dynamics(InputBlock *input, CalcParams *params,
                                           const Monomer *molecule, const Monomer *atom) {
     if (input->coar.mode) {
         hawaii_fatal("COAR_MODE is unsupported for ROTOR_BATH_DYNAMICS");
     }
-    if (params->total_trajectories != 1 || _wsize != 1) {
-        hawaii_fatal("A laboratory trace requires one trajectory and one MPI rank");
+    if (input->has_nmz_escape_radius) {
+        hawaii_fatal("NMZ_ESCAPE_RADIUS is unsupported for ROTOR_BATH_DYNAMICS. Use R0 for "
+                     "entry and exit");
     }
-
-    if (!(input->molecule_mass > 0.) || !isfinite(input->molecule_mass) ||
-        !(input->atom_mass > 0.) || !isfinite(input->atom_mass) || !(input->pressure_bar >= 0.) ||
-        !isfinite(input->pressure_bar) || !(input->Temperature > 0.) ||
-        !isfinite(input->Temperature)) {
-        hawaii_fatal("ROTOR_BATH_DYNAMICS requires positive MOLECULE_MASS, ATOM_MASS, TEMPERATURE "
-                     "and nonnegative PRESSURE_BAR");
-    }
+    if (!input->has_pressure || !isfinite(input->pressure_torr) || input->pressure_torr < 0.)
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires finite nonnegative PRESSURE in Torr");
+    if (!(input->Temperature > 0.) || !isfinite(input->Temperature))
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires finite positive TEMPERATURE");
     if (molecule->t != LINEAR_MOLECULE_REQ_INTEGER || atom->t != ATOM) {
         hawaii_fatal("ROTOR_BATH_DYNAMICS requires LINEAR_MOLECULE_REQ_INTEGER and ATOM");
     }
+    if (!(molecule->mass > 0.))
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires MASS in the first &MONOMER block (rotor)");
+    if (!(atom->mass > 0.))
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires MASS in the second &MONOMER block (bath atom)");
     if (!(molecule->II[0] > 0.) || !isfinite(molecule->II[0]) ||
         molecule->II[0] != molecule->II[1] || !isfinite(molecule->DJ) ||
-        !(molecule->initial_j >= 1.) || molecule->initial_j > INT_MAX ||
-        molecule->initial_j != floor(molecule->initial_j) || molecule->torque_cache_len == 0 ||
-        !(molecule->torque_limit > 0.) || !isfinite(molecule->torque_limit)) {
-        hawaii_fatal("ROTOR_BATH_DYNAMICS requires positive II, finite DJ, "
-                     "integer INITIAL_J >= 1 and valid torque settings");
+        molecule->torque_cache_len == 0 || !(molecule->torque_limit > 0.) ||
+        !isfinite(molecule->torque_limit)) {
+        hawaii_fatal(
+            "ROTOR_BATH_DYNAMICS requires positive II, finite DJ and valid torque settings");
     }
-    params->rotor_bath_escape_radius =
-        isnan(input->coar.escape_radius) ? params->nmz_escape_radius : input->coar.escape_radius;
-    if (!(params->R0 > 0.) || !isfinite(params->R0) ||
-        !(params->rotor_bath_escape_radius >= params->R0) ||
-        !isfinite(params->rotor_bath_escape_radius) || !(params->sampling_time > 0.) ||
+    if (input->has_initial_j[1]) {
+        hawaii_fatal("ROTOR_BATH_DYNAMICS accepts INITIAL_J in the first &MONOMER block");
+    }
+    if (input->has_initial_j[0] && (!(molecule->initial_j >= 1.) || molecule->initial_j > INT_MAX ||
+                                    molecule->initial_j != floor(molecule->initial_j))) {
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires integer INITIAL_J >= 1 when specified");
+    }
+    if (!(params->R0 > 0.) || !isfinite(params->R0) || !(params->sampling_time > 0.) ||
         !isfinite(params->sampling_time) || !(params->cvode_tolerance > 0.) ||
         !isfinite(params->cvode_tolerance)) {
-        hawaii_fatal("ROTOR_BATH_DYNAMICS requires R0, an escape radius >= R0, SAMPLING_TIME "
-                     "and CVODE_TOLERANCE");
+        hawaii_fatal("ROTOR_BATH_DYNAMICS requires finite positive R0, SAMPLING_TIME and "
+                     "CVODE_TOLERANCE");
+    }
+    if (!input->has_initial_j[0] && input->pressure_torr > 0. &&
+        (!(params->sampler_Rmin > 0.) || !(params->sampler_Rmin < params->R0))) {
+        hawaii_fatal("ROTOR_BATH_DYNAMICS thermal start at positive pressure requires "
+                     "0 < SAMPLER_RMIN < R0 in bohr");
     }
     if (params->MaxTrajectoryLength < 2)
         hawaii_fatal("ROTOR_BATH_DYNAMICS requires MAXTRAJECTORYLENGTH >= 2");
     if (!isfinite((params->MaxTrajectoryLength - 1) * params->sampling_time))
         hawaii_fatal("MAXTRAJECTORYLENGTH and SAMPLING_TIME must define a finite history duration");
 
-    double smaller = fmin(input->molecule_mass, input->atom_mass);
-    const double mu = smaller / (1. + smaller / fmax(input->molecule_mass, input->atom_mass));
+    if (!(params->rotor_bath_cf_burn_in_tolerance > 0.) ||
+        !isfinite(params->rotor_bath_cf_burn_in_tolerance)) {
+        hawaii_fatal("CF_BURN_IN_TOLERANCE must be finite and positive");
+    }
+    const double smaller = fmin(molecule->mass, atom->mass);
+    const double mu = smaller / (1. + smaller / fmax(molecule->mass, atom->mass));
     if (input->reduced_mass == 0.)
         input->reduced_mass = mu;
     else if (!isfinite(input->reduced_mass) ||
              fabs(input->reduced_mass - mu) > 8 * DBL_EPSILON * mu)
-        hawaii_fatal("PAIR_REDUCED_MASS disagrees with MOLECULE_MASS and ATOM_MASS");
+        hawaii_fatal("PAIR_REDUCED_MASS disagrees with the MASS values in &MONOMER");
 
-    params->rotor_bath_temperature = input->Temperature;
-    params->rotor_bath_pressure_bar = input->pressure_bar;
-    params->rotor_bath_molecule_mass = input->molecule_mass;
-    params->rotor_bath_atom_mass = input->atom_mass;
+    params->rotor_bath_pressure_bar = input->pressure_torr * TORR_TO_BAR;
+    params->rotor_bath_molecule_mass = molecule->mass;
+    params->rotor_bath_atom_mass = atom->mass;
     params->rotor_bath_rigid_inertia = molecule->II[0];
+}
+
+/** @brief Recognize a correlation checkpoint produced before processing begins. */
+static bool reads_correlation_checkpoint(const CalcParams *params, const char *path) {
+    if (params->calculation_type != CALCULATION_CORRELATION_SINGLE || !params->cf_filename)
+        return false;
+
+    const char *extension = strrchr(path, '.');
+    if (!extension || strcmp(extension, ".txt") != 0) return false;
+    const char *number = extension;
+    while (number > path && isdigit((unsigned char)number[-1])) {
+        --number;
+    }
+    if (number == extension || number - path < 5 || strncmp(number - 5, ".iter", 5) != 0)
+        return false;
+
+    errno = 0;
+    const uintmax_t iteration = strtoumax(number, NULL, 10);
+    if (errno == ERANGE || !iteration || iteration > params->niterations) return false;
+
+    String_Builder checkpoint = {0};
+    sb_append_format(&checkpoint, "%s.iter%04zu.txt", params->cf_filename, (size_t)iteration);
+    const bool matches = file_paths_overlap(checkpoint.items, path);
+    sb_free(&checkpoint);
+    return matches;
+}
+
+/** @brief Protect external processing inputs and declare its outputs in command order. */
+static bool register_processing_paths(FileOutputs *outputs, const CalcParams *params,
+                                      const Processing_Params *processing,
+                                      const Output_Config *oc) {
+    for (size_t i = 0; i < processing->fs.count; ++i) {
+        const Funcall *function = &processing->fs.items[i];
+        const char *name = function->name;
+        if (strcasecmp(name, "ROTOR_BATH_SPECTRUM") == 0) {
+            for (size_t j = 0; j < 3 && j < function->args.count; ++j) {
+                const Funcall_Argument *arg = &function->args.items[j];
+                if (arg->name || arg->typ != FUNCALL_ARGUMENT_STRING || !arg->string_storage)
+                    continue;
+                if (j == 0) {
+                    if (!file_outputs_protect(outputs, arg->string_storage)) return false;
+                } else {
+                    char *path = oc->project_name
+                                     ? prefix_with_dir(oc->project_name, arg->string_storage)
+                                     : strdup(arg->string_storage);
+                    const bool valid = path && file_outputs_reserve(outputs, path, false);
+                    free(path);
+                    if (!valid) return false;
+                }
+            }
+            continue;
+        }
+        const bool reads = strcasecmp(name, "READ_NMZ") == 0 || strcasecmp(name, "READ_CF") == 0 ||
+                           strcasecmp(name, "READ_SF") == 0 ||
+                           strcasecmp(name, "READ_SPECTRUM") == 0;
+        const bool writes_float = strcasecmp(name, "WRITE_FLOAT") == 0;
+        const bool writes = writes_float || strcasecmp(name, "WRITE_NMZ") == 0 ||
+                            strcasecmp(name, "WRITE_CF") == 0 ||
+                            strcasecmp(name, "WRITE_SF") == 0 ||
+                            strcasecmp(name, "WRITE_SPECTRUM") == 0;
+        if ((!reads && !writes) || !function->args.count) continue;
+
+        const Funcall_Argument *argument = &function->args.items[0];
+        if (argument->name || argument->typ != FUNCALL_ARGUMENT_STRING) continue;
+        const char *path = argument->string_storage;
+
+        if (reads) {
+            if (!file_outputs_has_output(outputs, path) &&
+                !reads_correlation_checkpoint(params, path) && !file_outputs_protect(outputs, path))
+                return false;
+        } else {
+            char *full_path = oc->project_name ? prefix_with_dir(oc->project_name, path) : NULL;
+            const bool valid =
+                file_outputs_reserve(outputs, full_path ? full_path : path, writes_float);
+            free(full_path);
+            if (!valid) return false;
+        }
+    }
+    return true;
+}
+
+/** @brief Identify run inputs and output destinations before opening the project journal. */
+static bool register_run_paths(FileOutputs *outputs, const char *configuration,
+                               const InputBlock *input, const CalcParams *params,
+                               const Monomer *first, const Monomer *second,
+                               const Processing_Params *processing, const Output_Config *oc,
+                               const char *linewidth_path, const char *logpath) {
+    const bool generated_pes = is_generated_zero_pes(input->so_potential);
+    const char *const protected_paths[] = {
+        configuration,      generated_pes ? NULL : input->so_potential,
+        input->so_dipole_1, input->so_dipole_2,
+        input->so_envelope,
+    };
+    for (size_t i = 0; i < sizeof(protected_paths) / sizeof(protected_paths[0]); ++i) {
+        if (protected_paths[i] && !file_outputs_protect(outputs, protected_paths[i])) return false;
+    }
+
+    if (generated_pes && oc->project_name) {
+        char *source = prefix_with_dir(oc->project_name, "generated_zero_pes.c");
+        char *library = prefix_with_dir(oc->project_name, "generated_zero_pes.so");
+        const bool valid = file_outputs_reserve(outputs, source, false) &&
+                           file_outputs_reserve(outputs, library, false);
+        free(source);
+        free(library);
+        if (!valid) return false;
+    }
+
+    const CalculationType type = params->calculation_type;
+    const bool spectrum = type == CALCULATION_FLUX_TRANSITION_FREQUENCY_SAMPLING ||
+                          (type == CALCULATION_FLUX && !linewidth_path);
+    const bool correlation = type == CALCULATION_CORRELATION_SINGLE ||
+                             type == CALCULATION_ROTOR_BATH_DYNAMICS ||
+                             type == CALCULATION_NMZ_FLUX;
+    if ((linewidth_path && !file_outputs_reserve(outputs, linewidth_path, false)) ||
+        (spectrum && !file_outputs_reserve(outputs, params->sf_filename, false)) ||
+        (correlation && !file_outputs_reserve(outputs, params->cf_filename, false)))
+        return false;
+    if (type == CALCULATION_ROTOR_BATH_DYNAMICS) {
+        char *blocks = mini_md_spectral_block_path(oc->project_name);
+        const bool valid = file_outputs_reserve(outputs, blocks, false) &&
+                           mini_md_reserve_diagnostics(outputs, oc->project_name);
+        free(blocks);
+        if (!valid) return false;
+    }
+    if (type == CALCULATION_CORRELATION_ARRAY) {
+        for (size_t i = 0; i < params->num_satellite_temperatures; ++i) {
+            if (!file_outputs_reserve(outputs, params->cf_filenames[i], false)) return false;
+        }
+    }
+
+    if (spectrum || linewidth_path || type == CALCULATION_CORRELATION_SINGLE) {
+        const char *paths[PAIR_HISTOGRAM_OUTPUT_COUNT];
+        const size_t count = pair_histogram_output_paths(first, second, !linewidth_path, paths);
+        for (size_t i = 0; i < count; ++i) {
+            if (paths[i] && !file_outputs_reserve(outputs, paths[i], false)) return false;
+        }
+    }
+
+    if ((type == CALCULATION_CORRELATION_SINGLE || type == CALCULATION_NMZ_FLUX ||
+         type == CALCULATION_PROCESSING) &&
+        !register_processing_paths(outputs, params, processing, oc))
+        return false;
+    return !logpath || file_outputs_reserve(outputs, logpath, false);
 }
 
 int main(int argc, char *argv[]) {
@@ -4751,6 +5159,9 @@ int main(int argc, char *argv[]) {
 
     int result = 0;
     DipoleModules dipoles = {0};
+    FileOutputs output_paths = {0};
+    char *linewidth_path = NULL;
+    int checkpoint_fd = -1;
 
     String_Builder file_contents = {0};
     if (!read_entire_file(filename, &file_contents)) {
@@ -4762,27 +5173,37 @@ int main(int argc, char *argv[]) {
 
     Lexer l = lexer_new(filename, file_contents.items, file_contents.items + file_contents.count);
 
-    InputBlock input_block = {.pressure_bar = NAN, .coar.escape_radius = NAN};
+    InputBlock input_block = {0};
     Monomer monomer1  = {0};
     Monomer monomer2  = {0};
-    CalcParams calc_params = {0};
+    CalcParams calc_params = {.gordon_j_max = 25, .rotor_bath_cf_burn_in_tolerance = 0.25};
 
     Processing_Params processing_params = {0};
     parse_params(&l, &calc_params, &input_block, &monomer1, &monomer2, &processing_params);
     validate_envelope_config(&input_block, &calc_params);
     const CalculationType type = calc_params.calculation_type;
-    if (type == CALCULATION_ROTOR_BATH_DYNAMICS) {
-        if (!calc_params.total_trajectories || !calc_params.cf_filename ||
-            !*calc_params.cf_filename) {
-            hawaii_fatal(
-                "ROTOR_BATH_DYNAMICS requires positive TOTAL_TRAJECTORIES and CF_FILENAME");
-        }
-        if (!input_block.so_potential || !*input_block.so_potential || !input_block.so_dipole_1 ||
-            !*input_block.so_dipole_1) {
-            hawaii_fatal("ROTOR_BATH_DYNAMICS requires SO_POTENTIAL and SO_DIPOLE");
-        }
-        configure_rotor_bath_dynamics(&input_block, &calc_params, &monomer1, &monomer2);
+    const bool gordon = gordon_linewidths_selected(&calc_params);
+    const bool rotor_bath = type == CALCULATION_ROTOR_BATH_DYNAMICS;
+    const char *checkpoint_selector = NULL;
+    if (rotor_bath) {
+        checkpoint_selector = MINI_MD_CHECKPOINT_SELECTOR;
+    } else if (gordon) {
+        checkpoint_selector = GORDON_CHECKPOINT_SELECTOR;
     }
+    if (rotor_bath && processing_params.fs.count)
+        hawaii_fatal("Use a separate CALCULATION_TYPE = PROCESSING configuration for "
+                     "ROTOR_BATH_SPECTRUM");
+    if (rotor_bath) {
+        if (!calc_params.total_trajectories || !calc_params.cf_filename ||
+            !*calc_params.cf_filename)
+            hawaii_fatal("%s requires positive TOTAL_TRAJECTORIES and CF_FILENAME",
+                         CALCULATION_TYPES[type]);
+        if (!input_block.so_potential || !*input_block.so_potential || !input_block.so_dipole_1 ||
+            !*input_block.so_dipole_1)
+            hawaii_fatal("%s requires SO_POTENTIAL and SO_DIPOLE", CALCULATION_TYPES[type]);
+    }
+    if (gordon) configure_gordon_linewidths(&input_block, &calc_params, &monomer1, &monomer2);
+    if (rotor_bath) configure_rotor_bath_dynamics(&input_block, &calc_params, &monomer1, &monomer2);
 
     if (*debug) {
         PRINT0("--------------------------------------------------\n");
@@ -4823,7 +5244,14 @@ int main(int argc, char *argv[]) {
             all_ok = false;
         }
 
-        bool requires_dipole = calc_params.calculation_type != CALCULATION_PARTITION_FUNCTION &&
+        if (all_ok && gordon && !is_generated_zero_pes(input_block.so_potential)) {
+            void *library = open_library(input_block.so_potential, RTLD_NOW | RTLD_LOCAL);
+            load_symbol(library, "pes_lab", false);
+            load_symbol(library, "dpes_lab", false);
+            dlclose(library);
+        }
+
+        bool requires_dipole = type != CALCULATION_PARTITION_FUNCTION && !gordon &&
                                !calc_params.translational_envelope;
         if (requires_dipole && input_block.so_dipole_1 != NULL) {
             if (access(input_block.so_dipole_1, F_OK) == 0) {
@@ -4871,24 +5299,49 @@ int main(int argc, char *argv[]) {
     }
 
     Output_Config oc = setup_output_config(&input_block, calc_params.calculation_type);
+    if (oc.project_name)
+        prefix_output_filenames(oc.project_name, &calc_params, &monomer1, &monomer2);
+    if (gordon) {
+        const char *name = oc.output_filename ? oc.output_filename : "linewidths";
+        linewidth_path = name[0] == '/' ? strdup(name) : prefix_with_dir(oc.project_name, name);
+        if (!linewidth_path) hawaii_fatal("Cannot allocate Gordon output path");
+    }
 
-    if (oc.project_name != NULL) {
-        if (_wrank == 0) {
+    int output_status = 0;
+    if (_wrank == 0) {
+        char *logpath = NULL;
+        if (oc.project_name) {
             if (mkdir(oc.project_name, 0755) != 0 && errno != EEXIST) {
-                ERROR("Failed to create project directory '%s': %s\n", oc.project_name, strerror(errno));
-                return_defer(1);
-            }
-
-            const char *logpath = prefix_with_dir(oc.project_name, HAWAII_LOG);
-            _logfile = fopen(logpath, "w");
-            if (_logfile == NULL) {
-                ERROR("Failed to open log file '%s': %s\n", logpath, strerror(errno));
-                return_defer(1);
+                ERROR("Failed to create project directory '%s': %s\n", oc.project_name,
+                      strerror(errno));
+                output_status = 1;
+            } else {
+                logpath = prefix_with_dir(oc.project_name, HAWAII_LOG);
             }
         }
-        INFO("Project directory: %s\n", oc.project_name);
-        prefix_output_filenames(oc.project_name, &calc_params, &monomer1, &monomer2);
+        if (!output_status) {
+            file_outputs_use(&output_paths);
+            if (!register_run_paths(&output_paths, filename, &input_block, &calc_params, &monomer1,
+                                    &monomer2, &processing_params, &oc, linewidth_path, logpath)) {
+                output_status = 1;
+            } else if (checkpoint_selector && (checkpoint_fd = checkpoint_lock(
+                                                   oc.project_name, checkpoint_selector)) < 0) {
+                ERROR("Cannot lock %s in '%s': %s\n", checkpoint_selector,
+                      oc.project_name ? oc.project_name : ".", strerror(errno));
+                output_status = 1;
+            } else if (logpath) {
+                _logfile = file_open_output(logpath, "w");
+                if (!_logfile) {
+                    ERROR("Failed to open log file '%s': %s\n", logpath, strerror(errno));
+                    output_status = 1;
+                }
+            }
+        }
+        free(logpath);
     }
+    MPI_Bcast(&output_status, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if (output_status) return_defer(1);
+    if (oc.project_name) INFO("Project directory: %s\n", oc.project_name);
 
     if (is_generated_zero_pes(input_block.so_potential)) {
         if (oc.project_name == NULL) {
@@ -4896,8 +5349,7 @@ int main(int argc, char *argv[]) {
             return_defer(1);
         }
 
-        size_t q_size = 3 + (monomer1.t % MODULO_BASE) / 2
-                          + (monomer2.t % MODULO_BASE) / 2;
+        size_t q_size = 3 + (monomer1.t % MODULO_BASE) / 2 + (monomer2.t % MODULO_BASE) / 2;
         char *generated_so_path = prefix_with_dir(oc.project_name,
                                                    "generated_zero_pes.so");
         int generation_ok = 1;
@@ -4957,59 +5409,65 @@ int main(int argc, char *argv[]) {
 
         collect_and_display_node_info();
 
+        PRINT0("Loaded configuration file: %s\n%s\n", filename, file_contents.items);
+    } else if (gordon || rotor_bath) {
+        PRINT0("HAWAII HYBRID v0.1, commit %s (%s)\n", GIT_COMMIT, GIT_BRANCH);
         PRINT0("Loaded configuration file: %s\n", filename);
-        PRINT0("%s\n", file_contents.items);
     }
 
     /*
      * PROCESSING tasks operate on correlation/spectral functions read from files, which already
      * carry the symmetry factor applied by the run that produced them, so it must not be applied
-     * a second time here.
+     * a second time here. Gordon widths scale with the buffer-gas number density.
+     * Rotor-bath correlations are normalized by the pooled zero-lag sum.
      */
-    if (calc_params.calculation_type == CALCULATION_PROCESSING) {
+    if (type == CALCULATION_PROCESSING || gordon || rotor_bath) {
         calc_params.pair_symmetry_factor = 1.0;
     } else {
         resolve_identical_monomers(&monomer1, &monomer2, &calc_params);
     }
 
     switch (calc_params.calculation_type) {
-        case CALCULATION_PR_MU: {
+        case CALCULATION_FLUX: {
             EnvelopeModule envelope = {0};
-            if (calc_params.translational_envelope) {
-                envelope = setup_envelope(input_block.so_envelope, &calc_params);
-                if (envelope.init != NULL) envelope.init(_wrank == 0);
-            } else {
-                initialize_dipoles(&dipoles, &input_block, calc_params.calculation_type);
+            if (!gordon) {
+                if (calc_params.translational_envelope) {
+                    envelope = setup_envelope(input_block.so_envelope, &calc_params);
+                    if (envelope.init != NULL) envelope.init(_wrank == 0);
+                } else {
+                    initialize_dipoles(&dipoles, &input_block, type);
+                }
             }
 
             setup_pes(&input_block);
-            MoleculeSystem ms = init_ms_from_monomers(input_block.reduced_mass, &monomer1, &monomer2, 0);
-            SFnc sf = calculate_spectral_function_using_prmu_representation_and_save(&ms, &calc_params, input_block.Temperature);
+            MoleculeSystem ms =
+                gordon ? setup_mpi_pair(input_block.reduced_mass, &monomer1, &monomer2)
+                       : init_ms_from_monomers(input_block.reduced_mass, &monomer1, &monomer2, 0);
+            const double temperature = input_block.Temperature;
+            const int status = run_flux(&ms, &calc_params, temperature, calc_params.flux_observable,
+                                        oc.project_name, linewidth_path, NULL);
             if (envelope.handle != NULL) {
                 if (envelope.free != NULL) envelope.free();
                 calc_params.envelope_callback = NULL;
                 dlclose(envelope.handle);
             }
-            UNUSED(sf);
+            free_ms(&ms);
+            if (status) return_defer(1);
             break;
         }
         case CALCULATION_ROTOR_BATH_DYNAMICS: {
             initialize_dipoles(&dipoles, &input_block, type);
             setup_pes(&input_block);
-            const uint64_t seed = resolve_random_seed(input_block.coar.seed);
-            MoleculeSystem system = init_ms_from_monomers_with_resolved_seed(
-                input_block.reduced_mass, &monomer1, &monomer2, (size_t)seed);
-            const DriverRunIdentity identity = collect_driver_run_identity(filename);
-            const int status = run_rotor_bath_dynamics(&system, &calc_params, &identity);
+            MoleculeSystem system = setup_mpi_pair(input_block.reduced_mass, &monomer1, &monomer2);
+            CFnc correlation = run_rotor_bath_dynamics(&system, &calc_params,
+                                                       input_block.Temperature, oc.project_name);
             free_ms(&system);
-            if (status) {
-                return_defer(1);
-            }
-            INFO("%s output written to %s\n", CALCULATION_TYPES[type], calc_params.cf_filename);
+            if (_wrank == 0) free_cfnc(correlation);
+            PRINT0("\nCorrelation written to %s\n", calc_params.cf_filename);
             break;
         }
         case CALCULATION_NMZ_FLUX:
-        case CALCULATION_PR_MU_TRANSITION_FREQUENCY_SAMPLING: {
+        case CALCULATION_FLUX_TRANSITION_FREQUENCY_SAMPLING: {
             initialize_dipoles(&dipoles, &input_block, calc_params.calculation_type);
 
             setup_pes(&input_block);
@@ -5018,7 +5476,8 @@ int main(int argc, char *argv[]) {
             char provenance[1024];
             snprintf(provenance,sizeof(provenance),"commit=%s source_sha256=%s config_fnv1a64=%016llx pes_fnv1a64=%016llx dipole_fnv1a64=%016llx",GIT_COMMIT,NMZ_SOURCE_SHA,(unsigned long long)nmz_file_hash(rest_argv[0]),(unsigned long long)nmz_file_hash(input_block.so_potential),(unsigned long long)nmz_file_hash(input_block.so_dipole_1));
             calc_params.nmz_provenance=provenance;
-            SFnc sf = calculate_spectral_function_using_prmu_transition_frequency_sampling_and_save(&ms, &calc_params, input_block.Temperature);
+            SFnc sf = calculate_flux_tfs_spectral_function_and_save(&ms, &calc_params,
+                                                                    input_block.Temperature);
             if(calc_params.calculation_type==CALCULATION_NMZ_FLUX) {
                 int status=sf.ntraj<0;
                 if(!status&&_wrank==0)status=run_processing(&processing_params,&oc);
@@ -5252,8 +5711,11 @@ int main(int argc, char *argv[]) {
 defer:
     free_dipoles(&dipoles);
     if (_logfile) fclose(_logfile);
+    file_outputs_free(&output_paths);
+    free(linewidth_path);
     sb_free(&file_contents);
     MPI_Finalize();
+    if (checkpoint_fd >= 0) close(checkpoint_fd);
 
     return result;
 }

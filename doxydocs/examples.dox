@@ -15,11 +15,11 @@
  * requantization procedure to the rotational motion of the CO molecule.
  * @include CF-F-CO-Ar-mixed.conf 
  *
- * @section section_co_ar_prmu CO-Ar spectral function (permanent dipole) in pr/mu representation applying requantization
+ * @section section_co_ar_flux CO-Ar spectral function (permanent dipole) using the flux-based method applying requantization
  * This file is used to calculate the line spectrum of CO in Ar bath. Note that only the permanent dipole can be used
  * in this calculation so that the contributions from different parts of the correlation function (permanent, mixed and induced)
  * can be scaled appropriately according the number density.  
- * @include prmu_co_ar_req+poisson.conf
+ * @include flux_co_ar_req+poisson.conf
  *  
  * @section section_co_ar_mixed_moment CO-Ar mixed (induced dipole-permanent dipole) spectral moment 
  * @include mixed-moment-CO-Ar.conf

@@ -2,7 +2,7 @@
  * @page spectral_function_examples Examples of calculating spectral function
  * @tableofcontents
  *
- * @section section_h2_ar_req H2-Ar spectral function (induced dipole) in pr/mu representation applying requantization
- * @include prmu_h2_ar_requantized.conf
+ * @section section_h2_ar_req H2-Ar spectral function (induced dipole) using the flux-based method applying requantization
+ * @include flux_h2_ar_requantized.conf
  *
  */

@@ -6,6 +6,10 @@ using namespace regression;
 extern "C" {
 int test_nmz_controls(int, char **);
 int test_nmz_driver(int, char **);
+int test_gordon_scattering(int, char **);
+int test_gordon_solver(int, char **);
+int test_gordon_driver(int, char **);
+int test_flux_sampling(int, char **);
 int test_linear_atoms(int, char **);
 int test_linear_atoms_static(int, char **);
 int test_rotor_distortion(int, char **);
@@ -39,6 +43,10 @@ struct Test {
 const Test tests[] = {
     {"nmz-controls", test_nmz_controls},
     {"nmz-driver", test_nmz_driver},
+    {"gordon-scattering", test_gordon_scattering},
+    {"gordon-solver", test_gordon_solver},
+    {"gordon-driver", test_gordon_driver},
+    {"flux-sampling", test_flux_sampling},
     {"linear-atoms", test_linear_atoms},
     {"linear-atoms-static", test_linear_atoms_static},
     {"rotor-distortion", test_rotor_distortion},

@@ -61,6 +61,9 @@ bool trajectory_apply_requantization(Trajectory *traj);
 void trajectory_reinit(Trajectory *traj);
 int make_step(Trajectory *traj, double tout, double *t);
 
+typedef double (*TrajectoryEvent)(Array state, const void *data);
+int trajectory_set_event(Trajectory *traj, TrajectoryEvent event, const void *data, int direction);
+
 void set_initial_condition(Trajectory *traj, Array qp);
 N_Vector make_vector(int size);
 void set_tolerance(Trajectory *traj, double tolerance);

@@ -226,7 +226,7 @@ Here we provide a detailed description of keywords handled in the \texttt{INPUT}
 \texttt{\#1. CALCULATION\_TYPE}. The program performs calculations based on the specified \texttt{CALCULATION\_TYPE}. This field is required and expected to be a plain string (no quotation marks). Note that there is no default value - the field must be explicitly provided. Supported calculation types:
 
 \begin{enumerate}[itemsep=-3pt]
-    \item \texttt{CALCULATION\_PR\_MU} 
+    \item \texttt{CALCULATION\_FLUX}
     \item \texttt{CALCULATION\_CORRELATION\_SINGLE} 
     \item \texttt{CALCULATION\_CORRELATION\_ARRAY}
     \item \texttt{CALCULATION\_PROCESSING} 
@@ -374,7 +374,7 @@ The integral is evaluated using \texttt{mpi\_perform\_integration}, whereas the 
 \label{subsec:example-correlation-co2-ar}
 
 \subsection{Calculating a spectral function using $p_r/\mu$-representation for CO$_2-$Ar}
-\label{subsec:example-prmu-co2-ar}
+\label{subsec:example-flux-co2-ar}
 
 \subsection{Calculating an array of correlation functions for CO$_2-$Ar}
 \label{subsec:example-correlation-array-co2-ar}
@@ -531,7 +531,7 @@ Function \recttext{\texttt{dipole}} \vspace*{-0.25em}
 %\noindent
 %\recttext{\texttt{enum CalculationType}} \vspace*{-0.25em}
 %\begin{longtable}{lp{15cm}}
-%    Values & \texttt{PRMU} = 0 \\
+%    Values & \texttt{FLUX} = 0 \\
 %           & \texttt{CORRELATION\_SINGLE} = 1 \\
 %           & \texttt{CORRELATION\_ARRAY} = 2 \\
 %    Description & \\ 
@@ -908,7 +908,7 @@ Function \recttext{\texttt{mpi\_perform\_integration}} \vspace*{-0.25em}
            & \texttt{/*correlation function calculation ONLY */} \\
            & \texttt{const char *cf\_filename} \\
            & \texttt{double Rcut // distance at which the trajectory is forcefully stopped, a.u.} \\
-           & \texttt{/* pr/mu calculation ONLY */} \\
+           & \texttt{/* flux-based calculation ONLY */} \\
            & \texttt{const char *sf\_filename} \\
            & \texttt{double ApproximateFrequencyMax // cm-1} \\
            & \texttt{double R0 // initial distance, a.u.} \\
@@ -1020,9 +1020,9 @@ Function \recttext{\texttt{invert\_momenta}} \vspace*{-0.25em}
 \end{longtable}
 
 \noindent
-MPI Function \recttext{\texttt{ calculate\_spectral\_function\_using\_prmu\_representation}} \vspace*{-0.25em}
+MPI Function \recttext{\texttt{ calculate\_flux\_spectral\_function}} \vspace*{-0.25em}
 \begin{longtable}{lp{15cm}}
-    Call & \texttt{SFnc calculate\_spectral\_function\_using\_prmu\_representation\_and\_save(*ms, *params, Temperature)} \\
+    Call & \texttt{SFnc calculate\_flux\_spectral\_function\_and\_save(*ms, *params, Temperature)} \\
     Arguments & \texttt{MoleculeSystem *ms} \\ 
               & \texttt{CalcParams *params} \\
               & \texttt{double Temperature} \\

@@ -199,8 +199,10 @@
  * @copybrief calculate_correlation_array_and_save 
  * @copydetails calculate_correlation_array_and_save 
  * 
- * @copybrief calculate_spectral_function_using_prmu_representation_and_save 
- * @copydetails calculate_spectral_function_using_prmu_representation_and_save 
+ * The flux-based driver shares trajectory setup and reporting across the
+ * spectrum and Gordon observables. Each observable supplies its own sampling,
+ * propagation and accumulation. See the
+ * [Gordon linewidths guide](@ref docs/gordon.md) for the scattering estimator.
  * 
  * @copybrief correlation_eval 
  * @copydetails correlation_eval
